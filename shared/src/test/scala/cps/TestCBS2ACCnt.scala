@@ -5,7 +5,7 @@ import org.junit.Assert.*
 
 import scala.util.*
 
-import cps.automaticColoring.{*,given}
+import cps.automaticColoring.given
 import scala.language.implicitConversions
 
 import java.util.concurrent.atomic.*
@@ -39,7 +39,7 @@ class TestCBS2ACCnt:
     val log = new Log
     val value = increment(counter) 
     if value % LOG_MOD == 0 then
-       log.log(s"counter value = ${value}")
+       log.log(s"counter value = ${await(value)}")
     if (value - 1 == LOG_TRESHOLD) then  
        // Conversion will not be appliyed for == . For this example we want automatic conversion, so -1
        log.log("counter TRESHOLD")
@@ -61,9 +61,9 @@ class TestCBS2ACCnt:
      val counter = createCounter(9)
      val c = cntAutomaticColoring(counter)
      val r: Try[Log] = c.run()
-     println(s"cn_automatic_coloring, r=$r, r.get.all=${r.get.all} counter.get()=${counter.get()} ")
-     assert(r.isSuccess)
-     assert(r.get.all.size == 1)
-     assert(counter.get() == 10)
+     //println(s"cn_automatic_coloring, r=$r, r.get.all=${r.get.all} counter.get()=${counter.get()} ")
+     assert(r.isSuccess, "r should be success")
+     assert(r.get.all.size == 1, "r.get.all.size==1")
+     assert(counter.get() == 10, "counter.get() == 10")
 
 

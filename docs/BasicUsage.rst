@@ -1,26 +1,19 @@
 Dependency
 ===========
 
-The current prerelease is 0.6.2 for using with scala3-3.0.0-RC3.
+The current prerelease is 0.9.4 for using with scala-3.1.0.
 
  .. code-block:: scala
 
-   scalaVersion := "3.0.0-RC3"
-   libraryDependencies += "com.github.rssh" %% "dotty-cps-async" % "0.6.2"
+   scalaVersion := "3.1.0"
+   libraryDependencies += "com.github.rssh" %% "dotty-cps-async" % "0.9.5"
 
-for JVM-projects. JavaScript also supported.
-
- .. code-block:: scala
-
-   libraryDependencies += "com.github.rssh" %%% "dotty-cps-async" % "0.6.2"
-
-
-Previous version is for 3.0.0-RC2:
+JavaScript also supported.
 
  .. code-block:: scala
 
-   scalaVersion := "3.0.0-RC2"
-   libraryDependencies += "com.github.rssh" %% "dotty-cps-async" % "0.5.0"
+   libraryDependencies += "com.github.rssh" %%% "dotty-cps-async" % "0.9.5"
+
 
 
 Basic Usage
@@ -34,7 +27,7 @@ We have two 'pseudo-functions' ``async`` and ``await`` [#f1]_ :
 
  .. code-block:: scala
 
-    def async[F[_], T](using am:CpsMonad[F]):(expr: T)=>F[T]
+    def async[F[_], T](using am:CpsMonad[F])(expr: T)=>F[T]
 
     def  await[F[_], T](f: F[T])(using CpsMonad[F]): T
 
@@ -59,8 +52,35 @@ Inside the async block, we can use await pseudo-function.
 
 `MyMonad` should be a type for which we have implemented `CpsMonad <https://github.com/rssh/dotty-cps-async/blob/master/shared/src/main/scala/cps/CpsMonad.scala>`_ or `CpsTryMonad <https://github.com/rssh/dotty-cps-async/blob/master/shared/src/main/scala/cps/CpsMonad.scala#L25>`_ (the latest supports try/catch) typeclass.
 
+The minimal complete snippet looks next:
 
-Monad can-be abstracted out as in next example:
+
+ .. code-block:: scala
+
+    package com.example.myModule
+
+    import scala.concurrent.*
+    import scala.concurrent.ExecutionContext.Implicits.global
+    import cps.*                          //  cps itself
+    import cps.monads.{*,given}           //  support for build-in monads (i.e. Future)
+
+    class TestMinimalExample:
+
+      def fetchGreeting(): Future[String] =    // dummy async function
+         Future successful "Hi"
+
+      def greet() = async[Future] {
+         val greeting = await(fetchGreeting())
+         println(greeting)
+      }
+  
+
+
+This minimal example is for Future monad, support for which is bundled in dotty-cps-async. 
+You can look at the :ref:`Integrations` section for the libraries needed for well-known monadic frameworks. 
+
+
+Also monad can be abstracted out as in the following example:
 
 
  .. code-block:: scala

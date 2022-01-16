@@ -3,8 +3,8 @@ High-order functions.
 
 Dotty-cps-async supports the automatic transformation of high-order functions,  where the lambda expression argument contains ``await``.  
 
-For example, let us have a list of remote servers and fetch some data from each of them. 
-Assume, that out http client provides next interface:
+For example, let us have a list of remote servers and fetch some data from them. 
+Assume  that our http client provides the next interface:
 
 .. code-block:: scala
 
@@ -19,9 +19,9 @@ Then we can fetch data from all servers just by using ``await`` in the ``map`` a
      urls.map( await(httpClient.fetchData(_)) )
 
 
-Note that the default ``map`` will run all operations sequentially. Sequential order of evaluation is needed to allow the code, like updating the multidimensional array in for loop, works correctly in an asynchronous case.
+Note that the default ``map`` will run all operations sequentially. Sequential evaluation is needed to allow the code to work correctly for a case of updating the multidimensional array in for loop with asynchronous operations.
 
-If we want all requests to run in parallel, we can start them in one map and when all started - wait for the end of requests:
+If we want all requests to run in parallel, we can start them in one map and, when all started - wait for the end of requests:
 
 .. code-block:: scala
 
@@ -47,16 +47,16 @@ which is implemented in cps runtime with signature
 Dotty-cps-async includes implementations of shifted methods for most of the standard library objects. So, it is possible to write something like ``x=cache.getOrElse( await(fetchData() )`` .
 
 
-Providing shifted functions.
-----------------------------
+How to provide shifted functions.
+--------------------------------
 
 
 Functional interface.
 ^^^^^^^^^^^^^^^^^^^^^^
 
 Suppose you want to make high-order methods of your class ``C`` be able to accept lambda functions with await. 
-In that case, you should implement ``given AsynsShift[C]`` typeclass with a shifted version of your high-order methods.  
-Such a 'shifted' version has an additional type parameter: ``F[_]``  and an additional list of arguments, inserted first, which contains the original object instance and an appropriative ``CpsMonad[F]``.  
+In that case, you should implement the ``given AsynsShift[C]`` typeclass with a shifted version of your high-order methods.  
+Such a 'shifted' version has an additional type parameter: ``F[_]``  and an additional list of arguments, inserted first, containing the original object instance and an appropriative ``CpsMonad[F]``.  
 
 
 Parameters should be changed in the following way:
@@ -109,8 +109,8 @@ Example:
        m.map(f(x))(_ => { sendSignal(x); old }) 
 
 
-As we have seen, shifted functions have an additional type parameter: F[_] and parameter CpsMonad[F]  (or more specific type, if needed).  Async transformer will substitute the call of `modify` into the call of `modify_async` during compilation.
-   Sometimes,  we already have F[_] as the type parameter of the enclosing class. In such a case, we can omit those additional parameters in the async variant.
+As we have seen, shifted functions have an additional type parameter: F[_] and parameter CpsMonad[F]  (or more specific type, if needed).  Async transformer will substitute the call of `modify` into `modify_async` during compilation.
+   Sometimes,  we already have F[_] as the type parameter of the enclosing class. We can omit those additional parameters in the async variant in such a case.
 
 Note that you should carefully decide whether you need async function support and how to deal with concurrent modifications.  For example, in the code snippet below, different changes will interleave with each other.
  Usually, low-level constructs do not need async counterparts.
@@ -121,7 +121,7 @@ Note that you should carefully decide whether you need async function support an
 Special semantics for substitutions in call chains
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-  Consider chain of calls, which accept async-shifted functions.  One example is  'withFilter' from standard collections library.  Let's look on the next code:  
+  Consider a chain of calls, which accepts async-shifted functions.  One example is  'withFilter' from the standard collections library.  Let's look ath the next code:  
 
 .. code-block:: scala
 
@@ -133,7 +133,7 @@ Special semantics for substitutions in call chains
 
 Here usual semantics of `withFilter` assume that we iterate `urls` only once.  But if we will translate this expression according to standard rules, we will receive two passes: one pass in async `withFilter` and the second in `flatMap`.
 
-To perform iteration once, we translate `withFilter` not to F[WithFilter] but to a substituted type DelayedWithFilter , which holds received predicate and delays actual evaluation upon the call of the next operation in chain.
+To perform iteration once, we translate `withFilter` not to F[WithFilter] but to a substituted type DelayedWithFilter , which holds the received predicate and delays actual evaluation upon the call of the next operation in the chain.
 
 The implementation of this class looks like:
 
@@ -146,7 +146,7 @@ The implementation of this class looks like:
                   extends CallChainAsyncSubst[F, WithFilter[A,C], F[WithFilter[A,C]] ]
  {
   // return eager copy
-  def _origin: F[WithFilter[A,C]] = ...
+  def _finishChain: F[WithFilter[A,C]] = ...
 
   def withFilter(q: A=>Boolean): DelayedWithFilter[F,A,CX,CA] =  ...
 
@@ -167,8 +167,8 @@ The implementation of this class looks like:
  }
 
 
-I.e., in delayed variant implemented all original class methods, which should or collect operations into the next delayed object or perform an actual batched call.   
-Also, we have the method `_origin`,  which is called when we have no next call in the chain: an example of such a case is   `val x = c.withFilter(p)`.  
+I.e., in delayed variant, all original class methods should or collect operations into the next delayed object or perform an actual batched call.   
+Also, we have the method `_finishChain`,  which is called when we have no next call in the chain: an example of such a case is   `val x = c.withFilter(p)`.  
 
 By convention, the substituted type should be derived from CallChainAsyncSubst[F,T] 
 
@@ -203,5 +203,10 @@ Also we can see, that our channel structure is already build on top of `F[_]`, s
  
 About name for `mapAsync` -- dotty-cps-async supports both variant: camelCase `mapAsync` and snake_case `map_async`. We propose to use next convention when naming such methods:  use `method_async` when async method unlikely will be called by programmer directly and used only for substitution in highg-order function; use `methodAsync` when we expect that developer can use this method directly along with cps substitution.
 
+
+Async high-order functional interfaces  
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+ For a case with an acynchronous high-order function interfaces (i.e., methods wich accept functions like `f:(A=>F[B])` ), the `async` macro can automatically transform the asynchronous result to have the same signature, so you can use awaits inside async lambdas without implementing additional methods or typeclasses.
 
 

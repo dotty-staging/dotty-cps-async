@@ -14,12 +14,20 @@ User Manual
    BasicUsage
    HighOrderFunctions
    MonadsInteroperability
+   AutomaticColoring
+   AsyncStreams
    Integrations
+   MonadContexts
    Features
    random-notes/index.rst
    FAQ
    References
 
+API docs
+========
+
+* `cps for JVM <api/jvm/index.html>`_  
+* `cps for JS <api/js/index.html>`_  
 
 Indices and tables
 ==================

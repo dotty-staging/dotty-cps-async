@@ -5,14 +5,19 @@ import scala.concurrent._
 import scala.concurrent.duration._
 import scala.quoted._
 import scala.util._
+import scala.util.control._
 
-given FutureAsyncMonad(using ExecutionContext): CpsSchedulingMonad[Future] with
+
+/**
+ * Default CpsMonad implementation for `Future`
+ **/
+class FutureAsyncMonadAPI(using ExecutionContext) extends CpsSchedulingMonad[Future] with CpsMonadInstanceContext[Future] {
 
    type F[+T] = Future[T]
 
    override type WF[T] = F[T]
 
-   def pure[T](t:T):Future[T] = Future(t)
+   def pure[T](t:T):Future[T] = Future.successful(t)
 
    def map[A,B](fa:F[A])(f: A=>B):F[B] =
         fa.map(f)
@@ -40,51 +45,63 @@ given FutureAsyncMonad(using ExecutionContext): CpsSchedulingMonad[Future] with
 
    def spawn[A](op: => F[A]): F[A] =
         val p = Promise[A]
-        summon[ExecutionContext].execute( () => p.completeWith(op) )
+        summon[ExecutionContext].execute{ 
+          () => 
+              try
+                p.completeWith(op) 
+              catch
+                case NonFatal(ex) =>
+                  p.complete(Failure(ex))
+        }
         p.future
 
+   /**
+   * returns failed Future, because cancellation is not supported.
+   */     
+   def tryCancel[A](op: Future[A]): Future[Unit] =
+        Future failed new UnsupportedOperationException("FutureAsyncMonad.tryCancel is unsupported")
 
-   def fulfill[T](t:F[T], timeout: Duration): Option[Try[T]] =
-        try
-          Await.ready(t, timeout)
-          t.value
-        catch
-          case ex: TimeoutException => t.value
+   /**
+    * join two computations in such way, that they will execute concurrently.
+    *  Since Future computation is already spawned, we can not spawn waiting for results here
+    **/
+   override def concurrently[A,B](fa:F[A], fb:F[B]): F[Either[(Try[A],Future[B]),(Future[A],Try[B])]] =
+       val p = Promise[Either[(Try[A],Future[B]),(Future[A],Try[B])]]
+       fa.onComplete{ ra =>
+          p.tryComplete(Success(Left((ra,fb))))
+       }
+       fb.onComplete{ rb =>
+          p.tryComplete(Success(Right((fa,rb))))
+       }
+       p.future
 
+  
    def executionContext = summon[ExecutionContext]
 
+}
+
+given FutureAsyncMonad(using ec: ExecutionContext): FutureAsyncMonadAPI = new FutureAsyncMonadAPI
+
+given futureDiscard: cps.automaticColoring.WarnValueDiscard[Future] with {}
+
+
+given futureMemoization: CpsMonadMemoization.Default[Future] with {}
 
 
 
-given cps.automaticColoring.WarnValueDiscard[Future] with {}
+given fromFutureConversion[G[_],T](using ex: ExecutionContext, m: CpsAsyncMonad[G]): CpsMonadConversion[Future,G] with
 
+  def apply[T](ft:Future[T]): G[T] =
+     summon[CpsAsyncMonad[G]].adoptCallbackStyle(listener => ft.onComplete(listener) )
+                                         
 
-given CpsMonadDefaultMemoization[Future] with {}
+given toFutureConversion[F[_], T](using ExecutionContext, CpsSchedulingMonad[F]): CpsMonadConversion[F,Future] with
 
-
-given fromFutureConversion[G[_]](using ExecutionContext, CpsAsyncMonad[G]): CpsMonadConversion[Future,G] =
-   new CpsMonadConversion[Future, G] {
-     override def apply[T](mf: CpsMonad[Future], mg: CpsMonad[G], ft:Future[T]): G[T] =
-           summon[CpsAsyncMonad[G]].adoptCallbackStyle(
-                                         listener => ft.onComplete(listener) )
-   }
-
-
-given toFutureConversion[F[_]](using ExecutionContext, CpsSchedulingMonad[F]): CpsMonadConversion[F,Future] =
-   new CpsMonadConversion[F, Future] {
-     override def apply[T](mf: CpsMonad[F], mg: CpsMonad[Future], ft:F[T]): Future[T] =
-        val p = Promise[T]()
-        val u = summon[CpsSchedulingMonad[F]].restore(
-                        mf.map(ft)( x => p.success(x) )
-                 )(ex => mf.pure(p.failure(ex)) )
-        // we need from uMonad some method to schedule ?
-        //   TODO: rething monad interfaces, maybe we shoud have something like: "adopt" instead spawn.
-        //     look's like for for cats IO such function can't exists, but application can provide runtime
-        //     which will called all spawns for running
-        summon[CpsSchedulingMonad[F]].spawn(u)
-        p.future
-   }
-
-
-
+  def apply[T](ft:F[T]): Future[T] =
+    val p = Promise[T]()
+    val u = summon[CpsSchedulingMonad[F]].restore(
+                        summon[CpsMonad[F]].map(ft)( x => p.success(x) )
+                 )(ex => summon[CpsMonad[F]].pure(p.failure(ex)) )
+    summon[CpsSchedulingMonad[F]].spawn(u)
+    p.future
 

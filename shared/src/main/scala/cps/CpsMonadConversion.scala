@@ -1,12 +1,11 @@
 package cps
 
 /**
- * You should implement this interface and made given instance available
- * for using await[F] in async[G]
+ * CpsMonadConversion -- conversion from `F[_]` to `G[_]`.
+ *  If the given instance of such morphism exists, then `await[F]` can be used inside `async[G]`
+ *@see [[cps.await]], [[cps.async]], [[cps.CpsMonad]]
  **/
 trait CpsMonadConversion[F[_],G[_]]:
-
-   def apply[T](mf:CpsMonad[F],mg:CpsMonad[G],ft:F[T]):G[T]
-
+  def apply[T](ft:F[T]): G[T]
 
 

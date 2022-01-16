@@ -227,6 +227,8 @@ class IterableOpsAsyncShift[A, C[X] <: Iterable[X] & IterableOps[X,C,C[X]], CA <
                                                         extends IterableAsyncShift[A,CA] {
 
 
+  def _cpsWithFilterSubst(ca:CA, predicate: A=>Boolean) =
+        WithFilterSubstAsyncShift[A,C,CA](ca, predicate, this)
 
   def map[F[_], B](c: CA, monad: CpsMonad[F])(f: A=> F[B]):F[C[B]] = 
     shiftedFold(c,monad)(
@@ -422,7 +424,7 @@ class DelayedWithFilter[F[_], A, C[X] <: Iterable[X]  & IterableOps[X,C,C[X]], C
 {
 
   // return eager copy
-  def _origin: F[WithFilter[A,C]] = {
+  def _finishChain: F[WithFilter[A,C]] = {
      m.map(runScan[A]((s,a)=>s.addOne(a)))(_.withFilter(_ => true))
   }
 
