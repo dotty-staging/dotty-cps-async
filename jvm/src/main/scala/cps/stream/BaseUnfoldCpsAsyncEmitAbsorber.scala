@@ -7,7 +7,7 @@ import scala.util.*
 import java.util.concurrent.atomic.*
 import java.util.concurrent.ConcurrentLinkedDeque
 
-trait BaseUnfoldCpsAsyncEmitAbsorber[R,F[_],C<:CpsMonadContext[F],T](using val ex:ExecutionContext, val asyncMonad: CpsConcurrentMonad.Aux[F,C]) extends CpsAsyncEmitAbsorber4[R,F,C,T]:
+trait BaseUnfoldCpsAsyncEmitAbsorber[R,F[_],C<:CpsMonadContext[F],T](using val ec:ExecutionContext, val asyncMonad: CpsConcurrentMonad[F]{ type Context = C}) extends CpsAsyncEmitAbsorber4[R,F,C,T]:
 
  
    def unfold[S](s0:S)(f:S => F[Option[(T,S)]]): R
@@ -179,7 +179,7 @@ trait BaseUnfoldCpsAsyncEmitAbsorber[R,F[_],C<:CpsMonadContext[F],T](using val e
                      // impossible.
                      asyncMonad.error(new RuntimeException(s"impossible: unexpected event $other")) 
 
-         def nextEvent(): F[SupplyEventRecord] =    
+         def nextEvent(): F[SupplyEventRecord] =   
             if (state.emitStart.compareAndSet(false,true)) then
                asyncMonad.pure(SpawnEmitter)
             else 

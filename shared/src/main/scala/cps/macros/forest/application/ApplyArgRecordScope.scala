@@ -2,12 +2,15 @@ package cps.macros.forest.application
 
 import scala.annotation.tailrec
 import scala.quoted._
-
+import scala.collection.immutable.Queue
+import scala.util.control.NonFatal
 
 import cps._
 import cps.macros._
+import cps.macros.common._
 import cps.macros.forest._
 import cps.macros.misc._
+
 
 
 trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
@@ -89,9 +92,25 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
     // means, that the value of argument can depend from the order of evaluation of aguments in a function.
     def isOrderDepended = !noOrderDepended
 
-    def shift(): ApplyArgRecord
+    def shift(shiftType: ApplicationShiftType): ApplyArgRecord
 
     def append(tree: CpsTree): CpsTree
+
+
+    def  applyRuntimeAwait(arg:Term, resultType: TypeRepr ): Term = 
+      val runtimeAwait = cpsCtx.runtimeAwait.getOrElse(throw new MacroError("Can't resolve runtime-await", posExpr(arg))).asTerm
+      val m = cpsCtx.monad.asTerm
+      val mc = cpsCtx.monadContext.asTerm
+      //TODO:  think how to setup pos.
+      Apply(
+       Apply(
+         TypeApply(Select.unique(runtimeAwait, "await"),List(Inferred(resultType))),
+         List(arg)
+       ),
+       List(m,mc)
+      )
+
+
 
   case class ApplyArgRepeatRecord(
        term: Repeated,
@@ -111,7 +130,7 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
     override def hasShiftedLambda = elements.exists(_.hasShiftedLambda)
     override def noOrderDepended = elements.forall(_.noOrderDepended)
     override def shouldBeChangedSync:Boolean = elements.exists(_.shouldBeChangedSync)
-    override def shift() = copy(elements = elements.map(_.shift()))
+    override def shift(shiftType: ApplicationShiftType) = copy(elements = elements.map(_.shift(shiftType)))
 
     override def append(tree: CpsTree): CpsTree =
        if (elements.isEmpty)
@@ -161,15 +180,16 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
 
   case class ApplyArgNoPrecalcTermRecord(
        term: Term,
-       index: Int
+       index: Int,
+       isChanged: Boolean
   ) extends ApplyArgRecord
   {
      def isAsync = false
      def hasShiftedLambda: Boolean = false
      def noOrderDepended = termIsNoOrderDepended(term)
-     def shouldBeChangedSync:Boolean = false
+     def shouldBeChangedSync:Boolean = isChanged
      def identArg(existsAsync: Boolean): Term = term
-     def shift(): ApplyArgRecord = this
+     def shift(shiftType: ApplicationShiftType): ApplyArgRecord = this
      override def append(tree: CpsTree): CpsTree = tree
   }
 
@@ -184,12 +204,19 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
      def isAsync = termCpsTree.isAsync
      def hasShiftedLambda: Boolean = false
      def noOrderDepended = termIsNoOrderDepended(term)
-     def shouldBeChangedSync:Boolean = false
+     def shouldBeChangedSync:Boolean = termCpsTree.isChanged
+     
      def identArg(existsAsync: Boolean): Term =
-            if (existsAsync) ident else term
-     def shift(): ApplyArgRecord = this
+            if (existsAsync) then
+              ident 
+            else if termCpsTree.isChanged then
+              termCpsTree.syncOrigin.get
+            else 
+              term
+
+     def shift(shiftType: ApplicationShiftType): ApplyArgRecord = this
      override def append(tree: CpsTree): CpsTree =
-        ValCpsTree(valDef, termCpsTree, tree)
+        ValCpsTree(termCpsTree.owner, valDef, termCpsTree, tree)
   }
 
 
@@ -197,8 +224,9 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
        term: Term,   // Lambda,  see coding of Lambda in Tasty Reflect.
        index: Int,
        cpsBody: CpsTree,
-       shifted: Boolean,
-       existsLambdaUnshift: Boolean
+       optShiftType: Option[ApplicationShiftType],
+       existsLambdaUnshift: Boolean,
+       owner: Symbol
   ) extends ApplyArgRecord {
 
        def hasShiftedLambda: Boolean = cpsBody.isAsync && !existsLambdaUnshift
@@ -210,36 +238,45 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
        def shouldBeChangedSync:Boolean = cpsBody.isChanged || (cpsBody.isAsync && existsLambdaUnshift )
 
        def identArg(existsAsync:Boolean): Term =
+         generateLambda(existsAsync, false)
+
+       def generateLambda(existsAsync: Boolean, allowUncontext: Boolean): Term =   
          if (cpsCtx.flags.debugLevel >= 15) then
             cpsCtx.log(s"ApplyArgLambdaRecord::identArg, cpsBody=${cpsBody}")
-            cpsCtx.log(s"ApplyArgLambdaRecord::identArg, hasShiftedLambda=${hasShiftedLambda}, shifted=${shifted}")
-         if (hasShiftedLambda || shifted) then
+            cpsCtx.log(s"ApplyArgLambdaRecord::identArg, hasShiftedLambda=${hasShiftedLambda}")
+         if (hasShiftedLambda || optShiftType.isDefined) then
+            val shiftType = optShiftType.getOrElse(ApplicationShiftType.CPS_ONLY)
             val (params, body) = extractParamsAndBody()
-            shiftedArgExpr(existsAsync, term.tpe, params, body)
+            shiftedArgExpr(existsAsync, shiftType, term.tpe, params, body)
          else if (shouldBeChangedSync) then
             val (params, body) = extractParamsAndBody()
             val paramNames = params.map(_.name)
             val paramTypes = params.map(_.tpt.tpe)
             cpsBody.syncOrigin match
-              case Some(changedBody) => 
-                 val mt = MethodType(paramNames)(_ => paramTypes, _ => changedBody.tpe.widen)
-                 Lambda(Symbol.spliceOwner, mt,
-                       (owner,args) => changeArgs(params,args,changedBody,owner).changeOwner(owner))
+              case Some(syncBody) =>
+                 if (cpsBody.isChanged) then 
+                    if (term.tpe.isContextFunctionType && !allowUncontext) then
+                      throw MacroError("Can't transform context function: TastyAPI don;t support this yet",posExpr(term))
+                    val mt = MethodType(paramNames)(_ => paramTypes, _ => syncBody.tpe.widen)
+                    Lambda(owner, mt,
+                       (owner,args) => changeArgs(params,args,syncBody,owner).changeOwner(owner))
+                 else
+                    term
               case None =>
                  if (existsLambdaUnshift) then
                     body.tpe.widen.asType match
-                      case '[F[r]] =>
-                         val nBody = '{ ${cpsCtx.monad}.flatMap(
+                      case '[F[r]] if body.tpe.widen <:< TypeRepr.of[F[r]] =>
+                        val nBody = '{ ${cpsCtx.monad}.flatMap(
                                              ${cpsBody.transformed.asExprOf[F[F[r]]]})((x:F[r])=>x) }.asTerm
-                         val mt = MethodType(paramNames)(_ => paramTypes, _ => body.tpe.widen)
-                         Lambda(Symbol.spliceOwner, mt, 
+                        val mt = MethodType(paramNames)(_ => paramTypes, _ => body.tpe.widen)
+                        Lambda(owner, mt, 
                               (owner,args) => changeArgs(params,args,nBody,owner).changeOwner(owner))
                       case _ =>
-                         throw MacroError(s"F[?] expected, we have ${body.tpe.widen.show}",term.asExpr)
+                        throw MacroError(s"F[?] expected, we have ${body.tpe.widen.show}",term.asExpr)
                  else
                     throw MacroError(s"Internal error: unshift is called when it not exists",term.asExpr)
          else
-            term
+            term 
 
        def extractParamsAndBody(): (List[ValDef], Term) =
          term match
@@ -247,19 +284,24 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
            case _ =>
               throw MacroError(s"Lambda expexted, we have ${term.asExpr.show}",term.asExpr)
 
-       def shiftedArgExpr(existsAsync:Boolean, identType: TypeRepr, params: List[ValDef], body:Term): Term =
+       def shiftedArgExpr(existsAsync:Boolean, shiftType: ApplicationShiftType, identType: TypeRepr, params: List[ValDef], body:Term): Term =
          identType match
-            case MethodType(paramNames, paramTypes, resType) =>
-                val mt = shiftedMethodType(paramNames, paramTypes, resType)
-                createAsyncLambda(mt, params, Symbol.spliceOwner)
+            case idmt@MethodType(paramNames, paramTypes, resType) =>
+                val mt = shiftType match
+                  case ApplicationShiftType.CPS_ONLY => cpsShiftedMethodType(paramNames, paramTypes, resType)
+                  case ApplicationShiftType.CPS_AWAIT => idmt
+                createAsyncLambda(mt, params, shiftType, Symbol.spliceOwner)
             case ft@AppliedType(tp,tparams) =>
                   if (ft.isFunctionType) {
                       //val paramTypes = tparams.dropRight(1).map(typeOrBoundsToType(_,false))
                       val paramTypes = tparams.dropRight(1)
                       val resType = tparams.last
                       val paramNames = params.map(_.name)
-                      val mt = shiftedMethodType(paramNames, paramTypes, resType)
-                      createAsyncLambda(mt, params, Symbol.spliceOwner)
+                      val mt = shiftType match 
+                        case ApplicationShiftType.CPS_ONLY => cpsShiftedMethodType(paramNames, paramTypes, resType)
+                        case ApplicationShiftType.CPS_AWAIT => 
+                           MethodType(paramNames)(_ => paramTypes, _ => resType)
+                      createAsyncLambda(mt, params, shiftType, Symbol.spliceOwner)
                   } else if (tp <:< partialFunctionType ) {
                       val (tIn, tOut) = tparams match
                          case tIn::tOut::Nil => (tIn, tOut)
@@ -269,34 +311,40 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
                          case m@Match(_,_) => m
                          case _ =>
                            throw MacroError(s"PartialFunction should be represented as Match term, we have $body", posExprs(body,term))
-                      createAsyncPartialFunction(tIn, tOut, matchTerm, params)
+                      createAsyncPartialFunction(tIn, tOut, matchTerm, params, shiftType)
                   } else {
                       throw MacroError(s"FunctionType expected, we have ${tp}", term.asExpr)
                   }
             case at@AnnotatedType(underlying,anon) =>
-                  shiftedArgExpr(existsAsync, underlying, params, body)
+                  shiftedArgExpr(existsAsync, shiftType, underlying, params, body)
             case other =>
-                  // TODO: logging compiler interface instead println
-                  println(s"MethodType expected, we have ${term.tpe}")
-                  println(s"term.show = ${term.show}")
-                  println(s"term.body = ${term}")
-                  println(s"mt = ${other}")
+                  report.error(
+                    s"""
+                      MethodType expected, we have ${term.tpe}
+                      term.show = ${term.show}
+                      term.body = ${term}
+                      mt = ${other}
+                    """
+                  )
                   throw MacroError(s"methodType expected for ${term.asExpr.show}, we have $other",term.asExpr)
 
-       def shift(): ApplyArgRecord = copy(shifted=true)
+       def shift(shiftType: ApplicationShiftType): ApplyArgRecord = copy(optShiftType = Some(shiftType))
 
-       def append(a: CpsTree): CpsTree = a
+       def append(a: CpsTree): CpsTree = 
+        report.warning("lambda in statement position",term.pos)
+        BlockCpsTree(owner, Queue(term), a.changeOwner(owner))
 
-       private def createAsyncPartialFunction(from: TypeRepr, to: TypeRepr, body: Match, params: List[ValDef]): Term =
+
+
+       private def createAsyncPartialFunction(from: TypeRepr, to: TypeRepr, body: Match, params: List[ValDef], shiftType: ApplicationShiftType): Term =
          val toInF = TypeRepr.of[F].appliedTo(List(to))
          val fromType = from
          val matchVar = body.scrutinee
          val paramNames = params.map(_.name)
 
-         if (cpsCtx.flags.debugLevel >= 15)
-             println(s"createAsyncPartialFunction: from = $from, to=$to")
-             println(s"toInF=$toInF")
-
+         if (cpsCtx.flags.debugLevel >= 15) then
+             cpsCtx.log(s"createAsyncPartialFunction: from = $from, to=$to")
+ 
          def newCheckBody(inputVal:Term):Term =
 
             val casePattern = '{
@@ -344,7 +392,11 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
                                  val nCaseDefs = caseDefs.map( cd =>
                                                     rebindCaseDef(cd, cd.rhs, b0, true, Symbol.spliceOwner))
                                  val nTerm = Match('x2.asTerm, nCaseDefs)
-                                 termCast(nTerm)
+                                 shiftType match
+                                   case  ApplicationShiftType.CPS_ONLY =>
+                                           termCast[ttt](nTerm)
+                                   case  ApplicationShiftType.CPS_AWAIT =>
+                                           applyRuntimeAwait(nTerm, TypeRepr.of[ttt]).asExprOf[ttt]
                                case _ =>
                                  throw MacroError(
                                    s"assumed that transformed match is Match, we have $nBody",
@@ -360,9 +412,13 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
 
          r
 
-       private def createAsyncLambda(mt: MethodType, params: List[ValDef], owner: Symbol): Term =
+       private def createAsyncLambda(mt: MethodType, params: List[ValDef], shiftType: ApplicationShiftType,  owner: Symbol): Term =
          val transformedBody = cpsBody.transformed
-         Lambda(owner, mt, (owner,args) => changeArgs(params,args,transformedBody,owner).changeOwner(owner))
+         val nBody = shiftType match
+            case ApplicationShiftType.CPS_ONLY => transformedBody
+            case ApplicationShiftType.CPS_AWAIT => 
+              applyRuntimeAwait(transformedBody,cpsBody.otpe)
+         Lambda(owner, mt, (owner,args) => changeArgs(params,args,nBody,owner).changeOwner(owner))
 
        private def rebindCaseDef(caseDef:CaseDef,
                                  body: Term,
@@ -392,8 +448,8 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
          }
 
          val (nPattern, newBindings) = rebindPatterns(caseDef.pattern, assoc)
-         val nGuard = caseDef.guard.map( TransformUtil.changeSyms(newBindings, _, owner ) )
-         val nBody = if (processBody) TransformUtil.changeSyms(newBindings, body, owner) else body
+         val nGuard = caseDef.guard.map( TransformUtil.changeSymsInTerm(newBindings, _, owner ) )
+         val nBody = if (processBody) TransformUtil.changeSymsInTerm(newBindings, body, owner) else body
          CaseDef(nPattern, nGuard, nBody)
        }
 
@@ -402,7 +458,7 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
 
 
        private def changeIdent(body:Term, oldSym: Symbol, newSym: Symbol, owner: Symbol): Term =
-         TransformUtil.changeSyms(Map(oldSym->Ref(newSym)), body, owner)
+         TransformUtil.changeSymsInTerm(Map(oldSym->Ref(newSym)), body, owner)
 
   }
 
@@ -416,7 +472,7 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
        def noOrderDepended = nested.noOrderDepended
        def shouldBeChangedSync = nested.shouldBeChangedSync
        def identArg(existsAsync: Boolean): Term = NamedArg(name, nested.identArg(existsAsync))
-       def shift(): ApplyArgRecord = copy(nested=nested.shift())
+       def shift(shiftType: ApplicationShiftType): ApplyArgRecord = copy(nested=nested.shift(shiftType))
        def append(a: CpsTree): CpsTree = nested.append(a)
 
   }
@@ -426,19 +482,28 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
   case class ApplyArgByNameRecord(term: Term,
                                   index: Int,
                                   cpsTree: CpsTree,
-                                  shifted: Boolean) extends ApplyArgRecord {
+                                  optShiftType: Option[ApplicationShiftType]) extends ApplyArgRecord {
     def identArg(existsAsync: Boolean): Term =
-      if !shifted then
-         term
-      else
-         val mt = MethodType(List())(_ => List(), _ => TypeRepr.of[F].appliedTo(List(term.tpe.widen)))
-         Lambda(Symbol.spliceOwner,mt, (owner,args) => cpsTree.transformed.changeOwner(owner))
+      optShiftType match
+        case None => term
+        case Some(shiftType) =>
+          val rType = shiftType match
+            case ApplicationShiftType.CPS_ONLY => TypeRepr.of[F].appliedTo(List(term.tpe.widen))
+            case ApplicationShiftType.CPS_AWAIT => term.tpe.widen
+          val mt = MethodType(List())(_ => List(), _ => rType)
+          Lambda(Symbol.spliceOwner,mt, (owner,args) => 
+            val transformedBody = cpsTree.transformed
+            val nBody = shiftType match
+              case ApplicationShiftType.CPS_ONLY => transformedBody
+              case ApplicationShiftType.CPS_AWAIT => applyRuntimeAwait(transformedBody, rType)
+            nBody.changeOwner(owner)
+          )
 
     def isAsync: Boolean = cpsTree.isAsync
-    def hasShiftedLambda: Boolean = shifted
+    def hasShiftedLambda: Boolean = cpsTree.isAsync || optShiftType.isDefined
     def noOrderDepended: Boolean = true
-    def shouldBeChangedSync: Boolean = false
-    def shift() = copy(shifted = true)
+    def shouldBeChangedSync: Boolean = cpsTree.isChanged
+    def shift(shiftType: ApplicationShiftType) = copy(optShiftType = Some(shiftType))
     def append(tree: CpsTree): CpsTree = tree
 
   }
@@ -454,13 +519,13 @@ trait ApplyArgRecordScope[F[_], CT, CC<:CpsMonadContext[F]]:
        def noOrderDepended = nested.noOrderDepended
        def shouldBeChangedSync: Boolean = nested.shouldBeChangedSync
        def identArg(existsAsync:Boolean): Term = nested.identArg(existsAsync)
-       def shift(): ApplyArgRecord = copy(nested=nested.shift())
+       def shift(shiftType: ApplicationShiftType): ApplyArgRecord = copy(nested=nested.shift(shiftType))
        def append(a: CpsTree): CpsTree =
              val na = nested.append(a)
              if (na eq a)
                 a
              else
-                InlinedCpsTree(tree.origin, tree.bindings, na)
+                InlinedCpsTree(tree.owner, tree.origin, tree.bindings, na)
   }
 
 

@@ -4,7 +4,10 @@ import scala.quoted._
 
 import cps._
 import cps.macros._
+import cps.macros.common._
 import cps.macros.misc._
+
+import cps.macros.forest.application.ApplicationShiftType
 
 trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
 
@@ -19,38 +22,48 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
    *
    * tails -- list of prepared sequence of curried arguments.
    **/
-  def runApply(applyTerm: Term,
+  def runApply(applyTerm: Apply,
               fun: Term,
               args: List[Term],
-              tails: List[Seq[ApplyArgRecord]]): CpsTree =
+              tails: List[Seq[ApplyArgRecord]])(owner: Symbol): CpsTree =
      if (cpsCtx.flags.debugLevel >= 10)
        cpsCtx.log(s"runApply, appyTerm=${safeShow(applyTerm)}")
      val monad = cpsCtx.monad
+     //if (fun.symbol == logicalAndSym || fun.symbol == logicalOrSym) {
+     //   handleBooleanAndOr(fun,args)
+     //} 
      // try to omit things, which should be eta-expanded,
      val r = fun match
+       case TypeApply(obj,targs) if obj.symbol == nonLocalReturnsReturningSym =>
+            runNonLocalReturnsReturning(applyTerm,fun,targs,args)(owner) 
        case TypeApply(obj,targs) =>
-            handleFunTypeApply(applyTerm,fun,args,obj,targs, tails)
+            handleFunTypeApply(applyTerm,fun,args,obj,targs, tails)(owner)
        case Select(obj,method) =>
-            handleFunSelect(applyTerm, fun, args, obj, method, tails)
+            if (fun.symbol == logicalAndSym || fun.symbol == logicalOrSym) then
+               handleBooleanAndOr(applyTerm, fun, obj, args)(owner)
+            else
+               handleFunSelect(applyTerm, fun, args, obj, method, tails)(owner)
        case Ident(name) =>
-            handleFunIdent(applyTerm, fun, args, name, tails)
+            handleFunIdent(applyTerm, fun, args, name, tails)(owner)
        case Apply(fun1@TypeApply(obj2,targs2), args1) if obj2.symbol == awaitSymbol =>
              // catch await early
              val (awaitable, monadContext) = args match
                case List(frs, snd) => (frs, snd)
                case other =>
                   throw MacroError(s"expected that await have two implicit argument, our args:${args}", posExprs(fun, applyTerm))
-             runAwait(applyTerm, args1.head, targs2.head.tpe, awaitable, monadContext)
+             runAwait(applyTerm, args1.head, targs2.head.tpe, awaitable, monadContext)(owner)
+       case applyFun@Apply(TypeApply(obj2,targs2),args1) if obj2.symbol == nonLocalReturnsThrowReturnSym /*&& cpsCtx.inShiftedReturning*/ =>
+             runNonLocalReturnsThrowReturn(applyTerm, applyFun, args1.head, targs2, args.head)(owner)
        case Apply(fun1, args1) =>
-            handleFunApply(applyTerm, fun, args, fun1, args1, tails)
+            handleFunApply(applyTerm, fun, args, fun1, args1, tails)(owner)
        case _ =>
-            handleFun(applyTerm, fun, args, tails)
+            handleFun(applyTerm, fun, args, tails)(owner)
      if (cpsCtx.flags.debugLevel > 15)
        cpsCtx.log(s"runApply result = ${r}")
        cpsCtx.log(s"runApply result transformed = ${safeShow(r.transformed)}")
      r
 
-  def sameSelect(funTerm:Term, name:String, targs:List[TypeTree], args:List[Term]):Option[Term] =
+  def sameSelect(funTerm:Term, name:String, targs:List[TypeTree], args:List[Term])(owner: Symbol):Option[Term] =
       if (cpsCtx.flags.debugLevel >= 15 && name=="apply")
           println(s"sameSelect: funTerm=${funTerm}")
           println(s"sameSelect: funTerm.tpe.typeSymbol=${funTerm.tpe.typeSymbol}")
@@ -68,17 +81,69 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
               case other =>
                 throw MacroError("expected that Select.overloaded should match apply", posExprs(other,funTerm))
 
+  
+  def handleBooleanAndOr(applyTerm: Apply, fun: Term, x: Term, args: List[Term])(owner: Symbol): CpsTree = {
+
+    def shortcutOpConst(x:Term): (Term, Boolean) = {
+      if (fun.symbol == logicalOrSym) {
+          (x, true)
+      } else {
+          ('{ !${x.asExprOf[Boolean]} }.asTerm,  false)
+          //(Apply(Select(x,logicalNotSym),List()), false)
+      }
+    }
+
+    def genShortcutIf(xCond:Expr[Boolean], xShort: Boolean, y: Expr[F[Boolean]]): Expr[F[Boolean]] = {
+      '{  if (${xCond}) {
+              ${cpsCtx.monad}.pure(${Expr(xShort)})
+          } else {
+               ${y} 
+          }
+      }
+    }
+
+    args match
+      case List(y) => 
+         val xCpsTree = runRoot(x)(owner)
+         val yCpsTree = runRoot(y)(owner)
+         (xCpsTree.syncOrigin, yCpsTree.syncOrigin) match
+            case (Some(xx), Some(yy)) =>
+               if (!xCpsTree.isChanged  && !yCpsTree.isChanged) then
+                  CpsTree.pure(owner, applyTerm, false)
+               else
+                  CpsTree.pure(owner,
+                               Apply( 
+                                 Select(xx,fun.symbol),
+                                 List(yy)
+                               )
+                  )
+            case (Some(xx), None) =>
+               val (xOp, xCnt) = shortcutOpConst(x)
+               val expr = genShortcutIf(xOp.asExprOf[Boolean], xCnt, yCpsTree.transformed.asExprOf[F[Boolean]])
+               CpsTree.impure(owner, expr.asTerm, TypeRepr.of[Boolean])
+            case (None, Some(yy)) =>
+               xCpsTree.monadMap(t => Apply.copy(applyTerm)(Select(t,fun.symbol),List(yy)), TypeRepr.of[Boolean])
+            case (None, None) =>
+               xCpsTree.monadFlatMap({ t =>
+                  val (tOp, tCnt) = shortcutOpConst(t)
+                  genShortcutIf(tOp.asExprOf[Boolean], tCnt,
+                                 yCpsTree.transformed.asExprOf[F[Boolean]]
+                  ).asTerm
+               }, TypeRepr.of[Boolean] )
+      case _ =>   
+         throw MacroError("expected that boolean operator should have one arguments", posExprs(applyTerm))
+  }              
 
   /**
    *applyTerm = Apply(fun, args)
    *fun = TypeApply(obj,targs)
    **/
-  def handleFunTypeApply(applyTerm: Term,
+  def handleFunTypeApply(applyTerm: Apply,
                          fun:Term,
                          args: List[Term],
                          obj:Term,
                          targs:List[TypeTree],
-                         tails:List[Seq[ApplyArgRecord]]): CpsTree =
+                         tails:List[Seq[ApplyArgRecord]])(owner: Symbol): CpsTree =
 
      if (cpsCtx.flags.debugLevel >= 10)
        cpsCtx.log( "runApply:handleFunTypeApply")
@@ -90,7 +155,7 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
        cpsCtx.log(s"targs=${targs}")
      obj match {
         case Select(obj1,method) =>
-          val cpsObj1 = runRoot(obj1)
+          val cpsObj1 = runRoot(obj1)(owner)
           if (cpsObj1.isAsync)
               cpsObj1 match
                  case lt: AsyncLambdaCpsTree =>
@@ -101,37 +166,37 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
                  case cls: CallChainSubstCpsTree =>
                           // check - is shifted have such name.
                           val shifted = cls.shifted
-                          sameSelect(shifted, method, targs, args) match
+                          sameSelect(shifted, method, targs, args)(owner) match
                             case None =>
                                // not-found, use origin
                                val cpsObj = cpsObj1.select(obj, obj.symbol, obj.tpe).typeApply(fun, targs, fun.tpe)
-                               handleArgs1(applyTerm, fun, cpsObj, args, tails)
+                               handleArgs1(applyTerm, fun, cpsObj, args, tails)(owner)
                             case Some(term) =>
                                // for now, will check both term and tree. TODO build CpsTree in sameSelect
-                               handleArgs1(applyTerm, term, CpsTree.pure(term, isChanged=true), args, tails, unpure=true)
+                               handleArgs1(applyTerm, term, CpsTree.pure(owner, term, isChanged=true), args, tails, unpure=true)(owner)
                  case _ =>
                      val cpsObj = cpsObj1.select(obj, obj.symbol, obj.tpe).typeApply(fun, targs, fun.tpe)
-                     handleArgs1(applyTerm, fun, cpsObj, args, tails)
+                     handleArgs1(applyTerm, fun, cpsObj, args, tails)(owner)
           else if (cpsObj1.isChanged)
               //val cpsObj = cpsObj1.applyTerm1(x=>TypeApply(Select(x,obj.symbol),targs), fun.tpe)
               val cpsObj = cpsObj1.select(obj, obj.symbol, obj.tpe).typeApply(fun, targs, fun.tpe)
-              handleArgs1(applyTerm, fun, cpsObj, args, tails)
+              handleArgs1(applyTerm, fun, cpsObj, args, tails)(owner)
           else
-              handleArgs1(applyTerm, fun, CpsTree.pure(fun), args, tails)
+              handleArgs1(applyTerm, fun, CpsTree.pure(owner, fun), args, tails)(owner)
         case Ident(name) =>
-          handleArgs1(applyTerm, fun, CpsTree.pure(fun), args, tails)
+          handleArgs1(applyTerm, fun, CpsTree.pure(owner, fun), args, tails)(owner)
         case _ =>
-          val cpsObj = runRoot(obj)
-          handleArgs1(applyTerm, fun, cpsObj, args, tails)
+          val cpsObj = runRoot(obj)(owner)
+          handleArgs1(applyTerm, fun, cpsObj, args, tails)(owner)
      }
 
 
-  def handleFunSelect(applyTerm:Term,
+  def handleFunSelect(applyTerm:Apply,
                       fun:Term,
                       args:List[Term],
                       obj:Term,
                       methodName: String,
-                      tails: List[Seq[ApplyArgRecord]]): CpsTree =
+                      tails: List[Seq[ApplyArgRecord]])(owner: Symbol): CpsTree =
      if (cpsCtx.flags.debugLevel >= 10)
        cpsCtx.log( "runApply:handleFunSelect")
        if (cpsCtx.flags.debugLevel >= 15)
@@ -147,7 +212,7 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
                   // here we catch await, inserted by implicit conversion.
                   // this code is likey depends from implementation details of a compiler
                   // mb create compiler-level API ?
-                  withInlineBindings(conv, runAwait(applyTerm, args.head, targs3.head.tpe, args1.head, args1.tail.head))
+                  withInlineBindings(owner, conv, runAwait(applyTerm, args.head, targs3.head.tpe, args1.head, args1.tail.head)(owner))
        case conv@Inlined(_,_,
                  Lambda(List(xValDef),
                    Block(List(),Apply(Apply(TypeApply(obj3,targs3),List(x)),args1)))
@@ -155,56 +220,56 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
                    && xValDef.symbol == x.symbol) =>
                   // transient inlines have no 'Typed' entry
                   //  TODO: handle non-inlined conversion
-                  withInlineBindings(conv,runAwait(applyTerm, args.head, targs3.head.tpe, args1.head, args1.tail.head))
+                  withInlineBindings(owner,conv,runAwait(applyTerm, args.head, targs3.head.tpe, args1.head, args1.tail.head)(owner))
        case _ =>
-         val cpsObj = runRoot(obj)
+         val cpsObj = runRoot(obj)(owner)
          if (cpsCtx.flags.debugLevel >= 15)
             cpsCtx.log(s"funSelect: cpsObj=${cpsObj}")
          cpsObj match
             case lt: AsyncLambdaCpsTree =>
                if (cpsCtx.flags.debugLevel >= 15)
                   cpsCtx.log(s"funSelect: AsyncLambdaCpsTree discovered, fun=$fun fun.tpe=${fun.tpe}")
-               handleArgs1(applyTerm, fun, cpsObj.select(fun, fun.symbol, fun.tpe), args, tails)
+               handleArgs1(applyTerm, fun, cpsObj.select(fun, fun.symbol, fun.tpe), args, tails)(owner)
             case cls: CallChainSubstCpsTree =>
                if (cpsCtx.flags.debugLevel >= 15)
                   cpsCtx.log(s"funSelect: CallChainSubstCpsTree discovered, fun=$fun fun.tpe=${fun.tpe}")
                   cpsCtx.log(s"funSelect: cls.shifted = ${cls.shifted.show}")
-               sameSelect(cls.shifted, methodName, List.empty, args) match 
+               sameSelect(cls.shifted, methodName, List.empty, args)(owner) match 
                   case None => 
                                if (cpsCtx.flags.debugLevel >= 15) then
                                   cpsCtx.log(s"not found name ${methodName} for ${cls.shifted.show}")
                                val cpsObj1 = cpsObj.select(fun,fun.symbol, fun.tpe)
-                               handleArgs1(applyTerm, fun, cpsObj1, args, tails)
+                               handleArgs1(applyTerm, fun, cpsObj1, args, tails)(owner)
                   case Some(term) => 
                                if (cpsCtx.flags.debugLevel >= 15) then
                                   cpsCtx.log(s"found sameSelect: ${term.show} ")
-                               val cpsObj1 = CpsTree.pure(term, isChanged = true)
-                               handleArgs1(applyTerm, fun, cpsObj1, args, tails, unpure=true)
+                               val cpsObj1 = CpsTree.pure(owner, term, isChanged = true)
+                               handleArgs1(applyTerm, fun, cpsObj1, args, tails, unpure=true)(owner)
             case _ =>
                if (cpsCtx.flags.debugLevel >= 15)
                   cpsCtx.log(s"funSelect: ! lambda || Subst, fun=$fun fun.tpe=${fun.tpe}")
-               handleArgs1(applyTerm, fun, cpsObj.select(fun, fun.symbol, fun.tpe), args, tails)
+               handleArgs1(applyTerm, fun, cpsObj.select(fun, fun.symbol, fun.tpe), args, tails)(owner)
 
-  def withInlineBindings(origin: Inlined, tree:CpsTree):CpsTree =
+  def withInlineBindings(owner: Symbol, origin: Inlined, tree:CpsTree):CpsTree =
         if (origin.bindings.isEmpty)
            tree
         else
-           InlinedCpsTree(origin, origin.bindings, tree)
+           InlinedCpsTree(owner, origin, origin.bindings, tree)
 
-  def handleFunIdent(applyTerm: Term, fun:Term, args:List[Term], name: String, tails: List[Seq[ApplyArgRecord]]):CpsTree =
-        handleArgs1(applyTerm, fun, CpsTree.pure(fun), args, tails)
+  def handleFunIdent(applyTerm: Apply, fun:Term, args:List[Term], name: String, tails: List[Seq[ApplyArgRecord]])(owner: Symbol):CpsTree =
+        handleArgs1(applyTerm, fun, CpsTree.pure(owner,fun), args, tails)(owner)
 
-  def handleFunApply(applyTerm: Term, fun:Term, args: List[Term],
+  def handleFunApply(applyTerm: Apply, fun:Term, args: List[Term],
                                       fun1: Term, args1: List[Term],
-                                      tails: List[Seq[ApplyArgRecord]]):CpsTree =
+                                      tails: List[Seq[ApplyArgRecord]])(owner:Symbol):CpsTree =
         val paramsDescriptor = MethodParamsDescriptor(fun)
-        val argsRecords = O.buildApplyArgsRecords(paramsDescriptor, args, cpsCtx)
-        runApply(applyTerm, fun1, args1, argsRecords::tails)
+        val argsRecords = O.buildApplyArgsRecords(paramsDescriptor, args /*, cpsCtx*/)(owner)
+        runApply(applyTerm, fun1, args1, argsRecords::tails)(owner)
 
 
-  def handleFun(applyTerm: Term, fun:Term, args:List[Term], tails: List[Seq[ApplyArgRecord]]):CpsTree =
-       val cpsFun = runRoot(fun)
-       handleArgs1(applyTerm, fun, cpsFun, args, tails)
+  def handleFun(applyTerm: Apply, fun:Term, args:List[Term], tails: List[Seq[ApplyArgRecord]])(owner: Symbol):CpsTree =
+       val cpsFun = runRoot(fun)(owner)
+       handleArgs1(applyTerm, fun, cpsFun, args, tails)(owner)
 
 
 
@@ -249,13 +314,13 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
    *@param unpure - if true, that this is call from shifted substitution, which is already return F[_] by design.
    *
   **/
-  def handleArgs1(applyTerm: Term,
+  def handleArgs1(applyTerm: Apply,
                   fun: Term,
                   cpsFun: CpsTree,
                   args: List[Term],
                   tails: List[Seq[ApplyArgRecord]],
                   unpure: Boolean = false
-                   ): CpsTree =  {
+                   )(owner: Symbol): CpsTree =  {
         if cpsCtx.flags.debugLevel >= 15 then
             cpsCtx.log(s"handleArgs1, fun=${safeShow(fun)}")
             cpsCtx.log(s" cpsFun=${cpsFun}")
@@ -268,7 +333,7 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
 
         val paramsDescriptor = MethodParamsDescriptor(fun)
 
-        val applyRecords = O.buildApplyArgsRecords(paramsDescriptor, args, cpsCtx)
+        val applyRecords = O.buildApplyArgsRecords(paramsDescriptor, args /*, cpsCtx*/)(owner)
 
         val argsProperties = ApplyArgsSummaryProperties.mergeSeqSeq(applyRecords::tails)
 
@@ -280,56 +345,104 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
             cpsCtx.log(s" existsShiftedLambda=${existsShiftedLambda}")
             cpsCtx.log(s" existsAsyncArg=${existsAsyncArg}")
             cpsCtx.log(s" existsPrependArg=${existsPrependArg}")
+            cpsCtx.log(s" shouldBeChangedSync=${shouldBeChangedSync}")
 
         if (!existsAsyncArg && !existsShiftedLambda && !shouldBeChangedSync) {
            val tailArgss = tails.map(_.map(_.term).toList)
            cpsFun match
               case lt: AsyncLambdaCpsTree =>
-                      CpsTree.impure(Select.unique(lt.rLambda,"apply").appliedToArgss(args::tailArgss), applyTerm.tpe)
+                      CpsTree.impure(owner,Select.unique(lt.rLambda,"apply").appliedToArgss(args::tailArgss), applyTerm.tpe)
               case _ =>
                       cpsFun.syncOrigin match
                          case Some(fun1) =>
                            if (!cpsFun.isChanged && !unpure)
-                             CpsTree.pure(applyTerm)
+                             CpsTree.pure(owner,applyTerm)
                            else
                              if (unpure)
                                 val internalApply = fun1.appliedToArgss(args::tailArgss)
-                                shiftedResultCpsTree(applyTerm, internalApply)
+                                shiftedResultCpsTree(applyTerm, internalApply)(owner)
                              else
-                                CpsTree.pure(fun1.appliedToArgss(args::tailArgss), true)
+                                CpsTree.pure(owner,fun1.appliedToArgss(args::tailArgss), true)
                          case _ =>
                             cpsFun.monadMap(x => x.appliedToArgss(args::tailArgss), applyTerm.tpe)
         } else {
-           var runFold = true
-           val lastCpsTree: CpsTree = if (!existsPrependArg && cpsFun.isSync) {
-                                    runFold = false
-                                    if (!existsShiftedLambda && !cpsFun.isChanged && 
-                                        !unpure && !shouldBeChangedSync)
-                                       CpsTree.pure(applyTerm)
-                                    else
-                                       buildApply(cpsFun, fun, applyRecords, applyTerm, argsProperties, unpure, tails)
-                                 } else {
-                                    buildApply(cpsFun, fun, applyRecords, applyTerm, argsProperties, unpure, tails)
-                                 }
-           if cpsCtx.flags.debugLevel >= 15 then
-               cpsCtx.log(s"handleArgs: runFold=$runFold")
-               cpsCtx.log(s"handleArgs: lastCpsTree=$lastCpsTree")
-           if (runFold)
-              val retval = (applyRecords::tails).foldRight(lastCpsTree){(pa,sa) =>
-                 pa.foldRight(sa){ (p,s) =>
-                   if (p.usePrepend(existsAsyncArg))
-                      p.append(s)
-                   else
-                      s
-                 }
-              }
-              if (cpsCtx.flags.debugLevel >= 15)
-                  cpsCtx.log(s"handleArgs: runFold result = ${retval}")
-              retval
-           else
-              lastCpsTree
+           val retval = cpsFun match {
+               case lt: AsyncLambdaCpsTree  =>
+                  buildApplyPrependArgsFlatMaps(cpsFun, fun, applyRecords, applyTerm, argsProperties, true, tails)(owner)        
+               case _ =>
+                  if (!cpsFun.isAsync) then
+                     buildApplyPrependArgsFlatMaps(cpsFun, fun, applyRecords, applyTerm, argsProperties, unpure, tails)(owner)
+                  else
+                     //note,that if cpsFun is async, it should be caclulated before arguments
+                     // (see https://github.com/rssh/dotty-cps-async/issues/67)
+                     cpsFun match
+                        case  sel: SelectTypeApplyCpsTree =>
+                           //  if this is select[typeapply](obj) then at first cps-transform object
+                           sel.nested.syncOrigin match
+                              case Some(nested) =>
+                                 buildApplyPrependArgsFlatMaps(cpsFun, fun, applyRecords, applyTerm, argsProperties, unpure, tails)(owner)
+                              case None =>
+                                 //  TODO:  optimize as with cpsFun branch above.
+                                 sel.nested.monadFlatMap({ x =>
+                                    val nFun = sel.apply(x)
+                                    val nCpsFun = CpsTree.pure(owner,nFun,true)
+                                    val cpsCall = buildApplyPrependArgsFlatMaps(nCpsFun, nFun, applyRecords, applyTerm, argsProperties, unpure, tails)(owner)
+                                    cpsCall.transformed
+                                 }, applyTerm.tpe.widen)
+                        case _ =>
+                           val tmpSym = Symbol.newVal(owner,"tmp_x",cpsFun.otpe.widen,Flags.EmptyFlags, Symbol.noSymbol)
+                           val symRef = Ref(tmpSym)
+                           val nCpsFun = CpsTree.pure(owner,symRef,true)
+                           val cpsCallWithArgs = buildApplyPrependArgsFlatMaps(nCpsFun,fun,applyRecords, applyTerm, argsProperties, unpure, tails)(owner)      
+                           cpsCallWithArgs.syncOrigin match
+                              case Some(syncCall) =>
+                                 cpsFun.monadMap({x => TransformUtil.changeSymsInTerm(Map(tmpSym -> x),syncCall,owner)},applyTerm.tpe.widen)
+                              case None =>
+                                 val callWithArgs = cpsCallWithArgs.transformed
+                                 cpsFun.monadFlatMap({ x =>
+                                    TransformUtil.changeSymsInTerm(Map(tmpSym -> x),callWithArgs,owner)
+                                 }, applyTerm.tpe.widen)
+           }
+           if (cpsCtx.flags.debugLevel >= 15) then
+               cpsCtx.log(s"handleArgs1: result = ${retval}")
+           retval
         }
   }
+
+ 
+   def buildApplyPrependArgsFlatMaps(cpsFun: CpsTree, fun: Term,
+                 argsRecords: Seq[ApplyArgRecord],
+                 applyTerm: Apply,
+                 argsProperties: ApplyArgsSummaryProperties,
+                 unpure: Boolean,
+                 tails: List[Seq[ApplyArgRecord]]
+                 )(owner: Symbol): CpsTree =  {
+
+      var runFold = true           
+      val lastCpsTree: CpsTree = if (!argsProperties.usePrepend && cpsFun.isSync) {
+                  runFold = false
+                  if (!argsProperties.hasShiftedLambda && !cpsFun.isChanged && 
+                      !unpure && !argsProperties.shouldBeChangedSync)
+                     CpsTree.pure(owner,applyTerm)
+                  else
+                     buildApply(cpsFun, fun, argsRecords, applyTerm, argsProperties, unpure, tails)(owner)
+               } else {
+                  buildApply(cpsFun, fun, argsRecords, applyTerm, argsProperties, unpure, tails)(owner)
+               } 
+               
+      val retval = if (runFold) {
+            (argsRecords::tails).foldRight(lastCpsTree){(pa,sa) =>
+               pa.foldRight(sa){ (p,s) =>
+                  if (p.usePrepend(argsProperties.hasAsync))
+                     p.append(s)
+                  else
+                     s
+               }
+            }
+         } else lastCpsTree
+
+      retval
+   }
 
 
   def findAsyncShiftTerm(e:Term):(ImplicitSearchResult, TypeRepr) =
@@ -340,76 +453,95 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
 
 
 
+
   def shiftedApplyCps(
-                      cpsTree: CpsTree, 
-                      originArgs:List[Term], 
-                      shiftedArgs: List[Term], 
-                      shiftedIndexes:Set[Int], //TODO: this should be List[Set[Int]]
-                      shiftedTails: List[List[Term]],
-                      applyTerm: Term): CpsTree =
+                      funCpsTree: CpsTree, 
+                      argRecords: Seq[ApplyArgRecord],
+                      argTails: List[Seq[ApplyArgRecord]],
+                      applyTerm: Term,
+                      withAsync: Boolean)(owner: Symbol): CpsTree =
 
     def condTypeApply(sel:Term, targs: List[TypeTree]):Term =
       if (targs.isEmpty) sel else TypeApply(sel,targs)
 
-    cpsTree.syncOrigin match
+    
+    funCpsTree.syncOrigin match
       case Some(origin) =>
-        val head = shiftedApplyTerm(origin, originArgs, shiftedArgs, shiftedIndexes)
-        shiftedResultCpsTree(applyTerm, head.appliedToArgss(shiftedTails))
+        val head = shiftedApplyTerm(origin, argRecords, withAsync)
+        shiftedResultCpsTree(applyTerm, head.withTailArgs(argTails, withAsync))(owner)
       case None =>
-        cpsTree match
-           case PureCpsTree(origin, _) => 
+        funCpsTree match
+           case _ : PureCpsTree  |  EmptyCpsTree => 
               // impossible
-              val head = shiftedApplyTerm(origin, originArgs, shiftedArgs, shiftedIndexes)
-              shiftedResultCpsTree(applyTerm, head.appliedToArgss(shiftedTails))
+              val originTerm = funCpsTree.syncOrigin.get
+              val head = shiftedApplyTerm(originTerm, argRecords, withAsync)
+              shiftedResultCpsTree(applyTerm, head.withTailArgs(argTails,withAsync))(owner)
            case SelectTypeApplyCpsTree(optOrigin,nested,targs,selects,otpe, changed) =>
               if (selects.isEmpty) then
                  if (targs.isEmpty) then
-                   shiftedApplyCps(nested,originArgs,shiftedArgs,shiftedIndexes,shiftedTails,applyTerm)
+                   shiftedApplyCps(nested,argRecords,argTails,applyTerm, withAsync)(owner)
                  else
                    // this can be only generice async-lambda
                    //  which is impossible to create in scala syntax
-                   throw MacroError("can't shift async head: ${cpsTree}", posExprs(applyTerm))
+                   throw MacroError(s"can't shift async head: ${funCpsTree}", posExprs(applyTerm))
               else
                  val current = selects.head
                  val prevSelects = selects.tail
                  val prev = SelectTypeApplyCpsTree.create(optOrigin,nested,targs,prevSelects,current.prevTpe, changed)
                  prev.monadFlatMap({x => 
                        val funToShift = condTypeApply(Select(x,current.symbol),current.targs)
-                       val head = shiftedApplyTerm(funToShift,originArgs,shiftedArgs,shiftedIndexes)
-                       head.appliedToArgss(shiftedTails)
+                       val head = shiftedApplyTerm(funToShift,argRecords,withAsync)
+                       head.withTailArgs(argTails, withAsync)
                  }, applyTerm.tpe)
-           case lt@AsyncLambdaCpsTree(originLambda,params,body,otpe) =>
-              val head = shiftedApplyTerm(lt.rLambda, originArgs, shiftedArgs, shiftedIndexes)
-              shiftedResultCpsTree(applyTerm, head.appliedToArgss(shiftedTails))
+           case lt@AsyncLambdaCpsTree(owner,originLambda,params,body,otpe) =>
+              val head = shiftedApplyTerm(lt.rLambda, argRecords, withAsync)
+              shiftedResultCpsTree(applyTerm, head.withTailArgs(argTails, withAsync))(owner)
            case x: AsyncCpsTree =>
               // this can be only function, so, try to call apply method
               x.monadMap({fun =>
-                  val head = shiftedApplyTerm(Select.unique(fun,"apply"), originArgs, shiftedArgs, shiftedIndexes)
-                  head.appliedToArgss(shiftedTails)
+                  val head = shiftedApplyTerm(Select.unique(fun,"apply"), argRecords, withAsync)
+                  head.withTailArgs(argTails, withAsync)
               }, applyTerm.tpe)
-           case BlockCpsTree(stats, last) =>
-                  BlockCpsTree(stats,shiftedApplyCps(last,originArgs,shiftedArgs,shiftedIndexes,
-                               shiftedTails, applyTerm))
-           case InlinedCpsTree(origin, bindings, nested) =>
-                  InlinedCpsTree(origin, bindings, shiftedApplyCps(nested, originArgs, shiftedArgs,
-                                         shiftedIndexes, shiftedTails, applyTerm))
-           case ValCpsTree(valDef, rightPart, nested, canBeLambda) =>
-                  ValCpsTree(valDef, rightPart, shiftedApplyCps(nested, originArgs, shiftedArgs,
-                                         shiftedIndexes, shiftedTails, applyTerm), canBeLambda)
+           case BlockCpsTree(owner,stats, last) =>
+                  BlockCpsTree(owner,stats,shiftedApplyCps(last,argRecords,
+                               argTails, applyTerm, withAsync)(owner))
+           case InlinedCpsTree(owner,origin, bindings, nested) =>
+                  InlinedCpsTree(owner,origin, bindings, shiftedApplyCps(nested, argRecords,
+                                         argTails, applyTerm, withAsync)(owner))
+           case ValCpsTree(owner,valDef, rightPart, nested, canBeLambda) =>
+                  ValCpsTree(owner,valDef, rightPart, shiftedApplyCps(nested, argRecords,
+                                        argTails, applyTerm, withAsync)(owner), canBeLambda)
            case AppendCpsTree(frs, snd) =>
                   AppendCpsTree(frs, 
-                      shiftedApplyCps(snd,originArgs,shiftedArgs,shiftedIndexes,shiftedTails,applyTerm))
-           case CallChainSubstCpsTree(origin, shifted, otpe) =>
-                  val head = shiftedApplyTerm(Select.unique(shifted,"apply"), originArgs, shiftedArgs, shiftedIndexes)
-                  shiftedResultCpsTree(applyTerm, head.appliedToArgss(shiftedTails))
+                      shiftedApplyCps(snd,argRecords,argTails,applyTerm, withAsync)(owner))
+           case CallChainSubstCpsTree(owner, origin, shifted, otpe) =>
+                  val head = shiftedApplyTerm(Select.unique(shifted,"apply"), argRecords, withAsync)
+                  shiftedResultCpsTree(applyTerm, head.withTailArgs(argTails, withAsync))(owner)
+           case _ => // impossible, but let's check
+                 throw MacroError(s"Unsupported fun: CpsTree:  $funCpsTree", applyTerm.asExpr)
                   
                   
 
-  def shiftedApplyTerm(term: Term, originArgs:List[Term], shiftedArgs: List[Term], shiftedIndexes:Set[Int]): Term =
+  def shiftedApplyTerm(funTerm: Term, argRecords: Seq[ApplyArgRecord], withAsync: Boolean): PartialShiftedApply =
 
     val monad = cpsCtx.monad.asTerm
 
-    def checkInplaceAsyncMethodCandidate(methodSym: Symbol, qual: Term, targs: List[TypeTree], args: List[Term]): Either[MessageWithPos,Boolean] =
+    def shiftArgs(shiftType: ApplicationShiftType): List[Term] =     
+      argRecords.map(_.shift(shiftType).identArg(withAsync)).toList
+
+    def applyCpsOnlyShift(makeApply: List[Term] => Term): PartialShiftedApply =
+      val newArgs = shiftArgs(ApplicationShiftType.CPS_ONLY)
+      val newApply = makeApply(newArgs)
+      PartialShiftedApply(ApplicationShiftType.CPS_ONLY, newApply)
+
+    def  applyCpsAwaitShift(): PartialShiftedApply =
+      val newArgs = shiftArgs(ApplicationShiftType.CPS_AWAIT)
+      // TODO: bring here ApplyTerm and use ApplyTerm.copy to save position
+      val newApply = Apply(funTerm, newArgs)
+      PartialShiftedApply(ApplicationShiftType.CPS_AWAIT, newApply)
+   
+
+    def checkInplaceAsyncMethodCandidate(methodSym: Symbol, qual: Term, targs: List[TypeTree]): Either[MessageWithPos,Boolean] =
        val paramSymss = methodSym.paramSymss
        val mPos = methodSym.pos.getOrElse(qual.pos)
        if (paramSymss.isEmpty) then
@@ -424,9 +556,9 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
               // TODO: additional check ?
               Right(nTypeArgsShifted == nTypeArgs + 1)
 
-    def findInplaceAsyncMethodCall(x:Select, shiftedName: String, 
-                                  targs: List[TypeTree], args: List[Term]): Either[List[MessageWithPos],Term] =
-         val qual = x.qualifier
+    def findInplaceAsyncMethodCall(qual:Term, shiftedName: String, 
+                                   targs: List[TypeTree], pos: Position): Either[List[MessageWithPos],PartialShiftedApply] =
+         //val qual = x.qualifier
 
          def withTargs(t:Term):Term =
            if (targs.isEmpty) 
@@ -438,13 +570,16 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
            case Nil =>
              Left(List())
            case m::Nil =>
-             checkInplaceAsyncMethodCandidate(m, qual, targs, args) match
+             checkInplaceAsyncMethodCandidate(m, qual, targs) match
                case Left(error) => Left(List(error))
                case Right(useExtraArgs) =>
-                 if (useExtraArgs)
-                   Right(Apply(TypeApply(Select.unique(qual,shiftedName), TypeTree.of[F]::targs), monad::args))
-                 else
-                   Right(Apply(withTargs(Select.unique(qual,shiftedName)), args))
+                 val newArgs = shiftArgs(ApplicationShiftType.CPS_ONLY) 
+                 val newApply = if (useExtraArgs) then {
+                        Apply(TypeApply(Select.unique(qual,shiftedName), TypeTree.of[F]::targs), monad::newArgs)
+                     } else {
+                        Apply(withTargs(Select.unique(qual,shiftedName)), newArgs)
+                     }
+                 Right(PartialShiftedApply(ApplicationShiftType.CPS_ONLY,newApply))
            case overloaded =>
                var errors: List[MessageWithPos] = List.empty
                var foundUseExtra: List[Symbol] = List.empty
@@ -453,7 +588,7 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
                while(!c.isEmpty) {
                  val sym = c.head
                  c = c.tail
-                 checkInplaceAsyncMethodCandidate(sym, qual, targs, args) match
+                 checkInplaceAsyncMethodCandidate(sym, qual, targs) match
                    case Left(e) => errors = e::errors
                    case Right(useExtra) =>
                       if (useExtra)
@@ -466,18 +601,24 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
                       Left(errors)
                    else
                       // TODO: add retval to overload check
-                      Right(Select.overloaded(qual,shiftedName,TypeTree.of[F].tpe::targs.map(_.tpe), monad::args))
+                      Right(applyCpsOnlyShift(
+                         args => Select.overloaded(qual,shiftedName,TypeTree.of[F].tpe::targs.map(_.tpe), monad::args)
+                      ))
                else 
                    if (foundUseExtra.isEmpty) then
-                      Right(Select.overloaded(qual,shiftedName,targs.map(_.tpe), args))
+                     Right(applyCpsOnlyShift(
+                        args => Select.overloaded(qual,shiftedName,targs.map(_.tpe), args)
+                     ))
                    else
                       // found both variants, can't choose ?
                       Left(List(
-                        MessageWithPos("More than one candidate for overloaded variant for method $shiftedName, qual=${qual.show}",x.pos)
+                        MessageWithPos(s"More than one candidate for overloaded variant for method $shiftedName, qual=${qual.show}",pos)
                       ))
             
 
-    def shiftSelectTypeApplyApply(x: Select, targs: List[TypeTree], args: List[Term]): Term =
+    def shiftSelectTypeApplyApply(x: Select, targs: List[TypeTree]): PartialShiftedApply =
+       // Looks like this code is obsolete when we have more general substitution.
+       //  TODO: recheck
        x.qualifier match
          case qual@Apply(Select(col,"withFilter"),List(predicate)) if (
                           qual.tpe <:< TypeRepr.of[scala.collection.WithFilter[?,?]]) =>
@@ -488,18 +629,26 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
                  val withFilterSubstSelect = Select.unique(csf,"_cpsWithFilterSubst")
                  val newQual = Apply(withFilterSubstSelect,List(col,predicate))       
                  val newSelect = Select.unique(newQual,x.name)
-                 TypeApply(newSelect, TypeTree.of[F]::targs).appliedTo(monad).appliedToArgs(args)
+                 val newArgs =  shiftArgs(ApplicationShiftType.CPS_ONLY)
+                 // TODO:   set pos.  mb pass origin typeApply for this.
+                 val newTerm = TypeApply(newSelect, TypeTree.of[F]::targs).appliedTo(monad).appliedToArgs(newArgs)
+                 PartialShiftedApply(ApplicationShiftType.CPS_ONLY, newTerm)
               case failure: ImplicitSearchFailure =>
-                 throw MacroError(s"Can't resolve [${askedShiftedType.show}] when parsing withFilter ",posExpr(col))
+                 if (cpsCtx.runtimeAwait.isDefined) then
+                    applyCpsAwaitShift()
+                 else
+                    throw MacroError(s"Can't resolve [${askedShiftedType.show}] when parsing withFilter ",posExpr(col))
          case _ =>
-            shiftSelectTypeApplyApplyClear(x, targs, args)
+            shiftSelectTypeApplyApplyClear(x.qualifier, x, targs)
 
-                        
-       
-    
-    def shiftSelectTypeApplyApplyClear(x:Select, targs:List[TypeTree], args: List[Term]): Term =
+                            
+            
+    def shiftSelectTypeApplyApplyClear(qual:Term, x: Ref, targs:List[TypeTree]): PartialShiftedApply =
 
-       val qual = x.qualifier
+       //val qual = x.qualifier
+       val xName = x match
+         case Ident(name) => name
+         case Select(_,name) => name
 
        def traceFunNotFound(msg:String, errors:List[MessageWithPos]): Unit =
           if (!errors.isEmpty) then
@@ -508,13 +657,13 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
               report.warning(e.message)
             )
 
-       val shiftedName = x.name + "_async"  
-       findInplaceAsyncMethodCall(x, shiftedName,  targs, args) match
+       val shiftedName = xName + "_async"  
+       findInplaceAsyncMethodCall(qual, shiftedName,  targs, x.pos) match
          case Right(t) => t
          case Left(funErrors) => 
            val funErrors0 = funErrors
-           val shiftedName1 = x.name + "Async"
-           findInplaceAsyncMethodCall(x, shiftedName1,  targs, args) match
+           val shiftedName1 = xName + "Async"
+           findInplaceAsyncMethodCall(qual, shiftedName1,  targs, x.pos) match
              case Right(t) => t
              case Left(funErrors) =>
                val (asyncShiftSearch, askedShiftedType) = findAsyncShiftTerm(qual)
@@ -526,112 +675,149 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
                                    } else {
                                      shiftType.typeSymbol
                                    }
-                   shiftSymbol.memberMethod(x.name) match
-                    case Nil =>
-                        throw MacroError(s"Method (${x.name}) is not defined in [${shiftType.show}], qual=${qual} ",posExpr(x))
-                    case m::Nil =>
-                        val newSelect = Select.unique(success2.tree, x.name)
-                        TypeApply(newSelect, TypeTree.of[F]::targs).appliedTo(qual,monad).appliedToArgs(args)
-                    case other =>
-                        // TODO: other args in typebounds [?]
-                        val expectedType = TransformUtil.createFunctionType(using qctx)(shiftedArgs.map(_.tpe), TypeBounds.empty)
-                        val shiftedCaller = Select.overloaded(success2.tree, x.name, (TypeTree.of[F]::targs).map(_.tpe), List(qual,monad), expectedType)
-                        Apply(shiftedCaller, args)
-                             
+                   shiftSymbol.memberMethod(xName) match
+                     case Nil =>
+                        cpsCtx.runtimeAwait match
+                           case None =>
+                              throw MacroError(s"Method (${xName}) is not defined in [${shiftType.show}], qual=${qual} ",posExpr(x))
+                           case Some(runtimeAwaitExpr) =>
+                              applyCpsAwaitShift()
+                     case m::Nil =>
+                        applyCpsOnlyShift{ args =>
+                           val newSelect = Select.unique(success2.tree, xName)
+                           TypeApply(newSelect, TypeTree.of[F]::targs).appliedTo(qual,monad).appliedToArgs(args)
+                        }
+                     case other =>
+                        applyCpsOnlyShift{ args =>
+                           // TODO: other args in typebounds [?]
+                           val shiftedArgTypes = args.map(_.tpe)
+                           val expectedType = TransformUtil.createFunctionType(using qctx)(shiftedArgTypes, TypeBounds.empty)
+                           val shiftedCaller = Select.overloaded(success2.tree, xName, (TypeTree.of[F]::targs).map(_.tpe), List(qual,monad), expectedType)
+                           Apply(shiftedCaller, shiftArgs(ApplicationShiftType.CPS_ONLY))
+                        }
                  case failure2: ImplicitSearchFailure =>
-                   traceFunNotFound(s"failed candidates for ${qual.show} ${shiftedName}",funErrors)
-                   if cpsCtx.flags.debugLevel >= 15 then
-                      for((a,i) <- args.zipWithIndex) {
-                        cpsCtx.log(s"arg($i)=${a.show}")
-                      }
-                   throw MacroError(s"Can't find AsyncShift (${failure2.explanation}) or async functions) for qual=${qual} name = ${x.name}, shiftedName=${shiftedName}, askedShiftedType=${askedShiftedType.show}",posExpr(x))
+                   if (cpsCtx.runtimeAwait.isDefined) then
+                     applyCpsAwaitShift() 
+                   else
+                     traceFunNotFound(s"failed candidates for ${qual.show} ${shiftedName}",funErrors)
+                     if cpsCtx.flags.debugLevel >= 15 then
+                        for((a,i) <- argRecords.zipWithIndex) {
+                           cpsCtx.log(s"arg($i)=${a.term.show}")
+                        }
+                     throw MacroError(s"Can't find AsyncShift (${failure2.explanation}) or async functions) for qual=${qual} name = ${xName}, shiftedName=${shiftedName}, askedShiftedType=${askedShiftedType.show}",posExpr(x))
 
+    def shiftIdentTypeApply(x:Ident, targs: List[TypeTree]): PartialShiftedApply = {
+       val owner = x.symbol.maybeOwner
+       if (owner.isType  && owner.name.endsWith("$")) {
+         // i.e. we have ident which is a method of imported object.
+         val qual = Ref.term(owner.companionModule.termRef)
+         shiftSelectTypeApplyApplyClear(qual,x,targs)
+       } else {
+         throw MacroError(s"Can't determinate qual for ${x.show} during search of AsyncShift",posExpr(x))
+       }
+    }
 
-    if (cpsCtx.flags.debugLevel >= 15)
-        cpsCtx.log(s"shiftCaller, t=$term")
-    term match
+    funTerm match
        case TypeApply(s@Select(qual,name),targs) =>
-                  shiftSelectTypeApplyApply(s, targs, shiftedArgs)
+                  shiftSelectTypeApplyApply(s, targs)
+       case TypeApply(id@Ident(_),targs) =>
+                  shiftIdentTypeApply(id, targs)
        case s@Select(qual,name) =>
-                    shiftSelectTypeApplyApply(s, Nil, shiftedArgs)
+                    shiftSelectTypeApplyApply(s, Nil)
        //case TypeApply(x, targs) =>  // now scala hvw no multiple type params
        //           Apply(TypeApply(shiftCaller(x),targs),args)
        case Lambda(params, body) =>
-                  val shiftedSymbols = params.zipWithIndex.filter{
-                      (p,i) => shiftedIndexes.contains(i)
-                  }.map{ (p,i) => p.symbol }.toSet
-                  val nBody = asyncShift(body, shiftedSymbols)
-                  ???
+            if (cpsCtx.runtimeAwait.isDefined) {
+               applyCpsAwaitShift()
+            } else {
+               //TODO: add specifal compile-only term for async lambda ???
+               ???
+            }
        case Block(statements, last) =>
                   // TODO: change cpsFun appropriative
-                  Block(statements, shiftedApplyTerm(last, originArgs, shiftedArgs, shiftedIndexes))
+                  val pa = shiftedApplyTerm(last, argRecords, withAsync)
+                  pa.copy(shifted = Block(statements,pa.shifted))
        case _ =>
-                  report.warning(s"""
-                     Need to shift $term, tpe.widen=${term.tpe.widen} 
-                     originArgs=${originArgs}
-                     shiftedArgs=${shiftedArgs}
-                  """, posExprs(term))
-                  throw MacroError(s"Can't shift caller ${term}",posExprs(term))
+            if (cpsCtx.runtimeAwait.isDefined) then
+               applyCpsAwaitShift()
+            else
+               report.warning(s"""
+                     Need to shift $funTerm, tpe.widen=${funTerm.tpe.widen} 
+                     argRecords=${argRecords}
+               """, posExprs(funTerm))
+               throw MacroError(s"Can't shift caller ${funTerm.show} (tree ${funTerm})",posExprs(funTerm))
 
   end shiftedApplyTerm
 
   def buildApply(cpsFun: CpsTree, fun: Term,
                  argRecords: Seq[ApplyArgRecord],
-                 applyTerm: Term,
+                 applyTerm: Apply,
                  argsProperties: ApplyArgsSummaryProperties,
                  inShiftedCallChain: Boolean,
                  tails: List[Seq[ApplyArgRecord]]
-                 ): CpsTree =
+                 )(owner: Symbol): CpsTree =
         if (cpsCtx.flags.debugLevel >= 15)
             cpsCtx.log(s"buildApply: fun=${safeShow(fun)}")
             cpsCtx.log(s"buildApply: cpsFun.isSync=${cpsFun.isSync}, withShiftedLambda=${argsProperties.hasShiftedLambda}, inShiftedCallChain=${inShiftedCallChain}")
         val withAsync = argsProperties.hasAsync
         val applyTpe = applyTerm.tpe
         if (argsProperties.hasShiftedLambda)
-          buildShiftedApply(cpsFun, fun, argRecords, withAsync, tails, applyTerm)
+          buildShiftedApply(cpsFun, fun, argRecords, withAsync, tails, applyTerm)(owner)
         else
           val args = argRecords.map(_.identArg(withAsync)).toList
           val tailArgss = tails.map(_.map(_.identArg(withAsync)).toList)
           val argss = args::tailArgss
-          cpsFun match
+          val retval = cpsFun match
              case lt:AsyncLambdaCpsTree =>
-                    CpsTree.impure(lt.rLambda.appliedToArgss(argss), applyTpe)
+                    //TODO: select.uniqe("apply") ?   weite test-case
+                    CpsTree.impure(owner,lt.rLambda.appliedToArgss(argss), applyTpe)
              case cs:CallChainSubstCpsTree =>
-                    shiftedResultCpsTree(applyTerm, cs.shifted.appliedToArgss(argss))
+                    if (cpsCtx.flags.debugLevel >= 15) {
+                       cpsCtx.log(s"buildApply: cs:CallChainSubstCpsTree")
+                    }
+                    shiftedResultCpsTree(applyTerm, cs.shifted.appliedToArgss(argss))(owner)
              case _ =>
                     cpsFun.syncOrigin match
                        case Some(fun) =>
                           val applied = fun.appliedToArgss(argss)
                           if (inShiftedCallChain)
-                             shiftedResultCpsTree(applyTerm, applied)
+                             shiftedResultCpsTree(applyTerm, applied)(owner)
                           else
-                             CpsTree.pure(applied, isChanged=true)
+                             CpsTree.pure(owner,applied, isChanged=true)
                        case None =>
                           if (inShiftedCallChain)
                              val shifted = cpsFun.transformed
-                             shiftedResultCpsTree(applyTerm, shifted.appliedToArgss(argss))
+                             shiftedResultCpsTree(applyTerm, shifted.appliedToArgss(argss))(owner)
                           else
                              cpsFun.monadMap(x => x.appliedToArgss(argss), applyTpe)
+          if (cpsCtx.flags.debugLevel >= 15) {
+             cpsCtx.log(s"buildApply: retval = $retval")
+          }
+          retval
 
 
-  def shiftedResultCpsTree(origin: Term, shifted: Term): CpsTree =
-      if (shifted.tpe.isFunctionType)
+  def shiftedResultCpsTree(origin: Term, shifted: Term)(owner: Symbol): CpsTree =
+   
+      if (shifted.tpe.widen =:= origin.tpe.widen) then
+          // when shifted result type is the same as result type.
+          // can be during cpsTrre.await
+          CpsTree.pure(owner, shifted, isChanged=true)
+      else if (shifted.tpe.isFunctionType) then
          // TODO: extract argument types. now - one experiment
          shifted.tpe match
-           case AppliedType(f,List(a,AppliedType(m,b))) if f <:< TypeRepr.of[Function1] =>
-             val sym = Symbol.newVal(Symbol.spliceOwner, "shiftedArg", a.widen, Flags.EmptyFlags, Symbol.noSymbol)
-             AsyncLambdaCpsTree(origin, List(ValDef(sym,None)),
-                  CpsTree.impure(Apply(Select.unique(shifted,"apply"),List(Ref(sym))),b.head),origin.tpe)
-           case _ =>
-             throw MacroError("Async function with arity != 1 is not supported yet",posExprs(shifted,origin))
-      else if (shifted.tpe <:< TypeRepr.of[cps.runtime.CallChainAsyncShiftSubst[F,?,?]])
-         CallChainSubstCpsTree(origin, shifted, origin.tpe)
-      else if (shifted.tpe.widen =:= origin.tpe.widen) 
-         // experimental, when shifted result type is the same as result type.
-         CpsTree.pure(shifted, isChanged=true)
+            case AppliedType(f,List(a,AppliedType(m,b))) if f <:< TypeRepr.of[Function1] =>
+               val sym = Symbol.newVal(owner, "shiftedArg", a.widen, Flags.EmptyFlags, Symbol.noSymbol)
+               AsyncLambdaCpsTree(owner, origin, List(ValDef(sym,None)),
+                        // will be changed.   (TODO: changer asyncLamfda signature ?[owner=>body instead body.])
+                        CpsTree.impure(owner,Apply.copy(origin)(Select.unique(shifted,"apply"),List(Ref(sym))),b.head),
+                        origin.tpe)
+            case _ =>
+               throw MacroError("Async function with arity != 1 is not supported yet",posExprs(shifted,origin))
+      else if (shifted.tpe <:< TypeRepr.of[cps.runtime.CallChainAsyncShiftSubst[F,?,?]]) then
+         CallChainSubstCpsTree(owner, origin, shifted, origin.tpe)
       else
-         CpsTree.impure(shifted, origin.tpe)
-
+         CpsTree.impure(owner, shifted, origin.tpe)
+    
 
 
 
@@ -641,24 +827,19 @@ trait ApplyTreeTransform[F[_],CT, CC<:CpsMonadContext[F]]:
                         argRecords:Seq[ApplyArgRecord],
                         withAsync: Boolean,
                         tails:List[Seq[ApplyArgRecord]],
-                        applyTerm:Term ): CpsTree =
-      val shiftedIndexes = argRecords.zipWithIndex.filter(_._1.hasShiftedLambda).map(_._2)
-      val shiftedArgs = argRecords.map(_.shift().identArg(withAsync)).toList
-      val originArgs = argRecords.map(_.term).toList
+                        applyTerm: Apply)(owner: Symbol): CpsTree =
       if (cpsCtx.flags.debugLevel >= 15)
           cpsCtx.log(s"buildShiftedApply::fun=${fun}")
           cpsCtx.log(s"buildShiftedApply::argRecords=${argRecords}")
-          cpsCtx.log(s"buildShiftedApply::shiftedArgs=${shiftedArgs}")
           cpsCtx.log(s"buildShiftedApply::tails=${tails}")
-      val shiftedTails = tails.map(_.map(_.shift().identArg(withAsync)).toList)
-      shiftedApplyCps(cpsFun, originArgs, shiftedArgs, shiftedIndexes.toSet, shiftedTails, applyTerm)
+      shiftedApplyCps(cpsFun, argRecords, tails, applyTerm, withAsync)(owner)
 
 
 object ApplyTreeTransform:
 
 
   def run[F[_]:Type,T:Type,C<:CpsMonadContext[F]:Type](using qctx1: Quotes)(cpsCtx1: TransformationContext[F,T,C],
-                         applyTerm: qctx1.reflect.Term,
+                         applyTerm: qctx1.reflect.Apply,
                          fun: qctx1.reflect.Term,
                          args: List[qctx1.reflect.Term]): CpsExpr[F,T] = {
      //val tmpCpsCtx = cpsCtx
@@ -678,18 +859,13 @@ object ApplyTreeTransform:
          val cpsCtx = cpsCtx1
 
          def bridge(): CpsExpr[F,T] =
-            val treeResult = runApply(applyTerm.asInstanceOf[qctx.reflect.Term],
+            val treeResult = runApply(applyTerm.asInstanceOf[qctx.reflect.Apply],
                                 fun.asInstanceOf[qctx.reflect.Term],
                                 args.asInstanceOf[List[qctx.reflect.Term]],
                                 Nil
-                             )
-            try
+                             )(qctx.reflect.Symbol.spliceOwner)
               val exprResult = treeResult.toResult[T]
               exprResult
-            catch
-              case ex: Throwable =>
-                ex.printStackTrace()
-                throw ex
 
      }
      (new Bridge).bridge()

@@ -5,6 +5,7 @@ package cps.macros
 import scala.quoted._
 
 import cps._
+import cps.macros.common._
 import cps.macros.misc._
 
 import cps.macros.forest.*
@@ -35,7 +36,7 @@ trait CpsExpr[F[_]:Type,T:Type](monad:Expr[CpsMonad[F]], prev: Seq[ExprTreeGen])
 
   def fLast(using Quotes): Expr[F[T]]
 
-  def transformed(using Quotes): Expr[F[T]] =
+  def transformed(using Quotes): Expr[F[T]] = {
      import quotes.reflect._
      val DEBUG = true
      if (prev.isEmpty)
@@ -68,13 +69,9 @@ trait CpsExpr[F[_]:Type,T:Type](monad:Expr[CpsMonad[F]], prev: Seq[ExprTreeGen])
 
        val changedLast = lastTerm.changeOwner(newOwner)
 
-       try {
-          Block(changedPrevs, changedLast).asExprOf[F[T]]
-       } catch {
-         case ex: Throwable =>
-          println(s"here")
-          throw ex;
-       }
+       Block(changedPrevs, changedLast).asExprOf[F[T]]
+  }
+
 
   def prependExprs(exprs: Seq[ExprTreeGen]): CpsExpr[F,T]
 
@@ -97,9 +94,12 @@ trait CpsExpr[F[_]:Type,T:Type](monad:Expr[CpsMonad[F]], prev: Seq[ExprTreeGen])
   def flatMapIgnore[A:Type](t: Expr[F[A]])(using Quotes): CpsExpr[F,A] =
          flatMap( '{ _ => $t } )
 
+  def show(using Quotes): String =
+    this.toString
+
 
 abstract class SyncCpsExpr[F[_]:Type, T: Type](dm: Expr[CpsMonad[F]],
-                                      prev: Seq[ExprTreeGen]) extends CpsExpr[F,T](dm, prev):
+                                               prev: Seq[ExprTreeGen]) extends CpsExpr[F,T](dm, prev):
 
      override def isAsync = false
 
@@ -153,6 +153,10 @@ case class GenericSyncCpsExpr[F[_]:Type,T:Type](
        override def flatMapIgnore[A:Type](t: Expr[F[A]])(using Quotes): CpsExpr[F,A] =
             GenericAsyncCpsExpr(dm, prev, '{ ${dm}.flatMap($dm.pure($last))(_ => $t) } )
 
+       override def show(using Quotes) = {
+         import quotes.reflect.*
+         s"GenericSyncCpsExpr(dm=${dm.show},prev=$prev, lastExpr=${lastExpr.show}, changed=$changed)"
+       }
 
 
 
@@ -192,6 +196,12 @@ case class GenericAsyncCpsExpr[F[_]:Type,T:Type](
 
     override def flatMapIgnore[A:Type](t: Expr[F[A]])(using Quotes): CpsExpr[F,A] =
            FlatMappedCpsExpr(dm,Seq(),this, '{ (_:T) => $t })
+
+
+    override def show(using Quotes) = {
+      import quotes.reflect.*
+      s"GenericAsyncCpsExpr(dm=${dm.show},prev=$prev, fLastExpr=${fLastExpr.show})"
+    }
 
 }
 

@@ -13,11 +13,13 @@ User Manual
 
    BasicUsage
    HighOrderFunctions
+   ReturningClause
    MonadsInteroperability
    AutomaticColoring
    AsyncStreams
    Integrations
    MonadContexts
+   RuntimeAwait
    Features
    random-notes/index.rst
    FAQ

@@ -6,9 +6,10 @@ import org.junit.Assert._
 import scala.quoted._
 import scala.util.Success
 import scala.util.Failure
+import cps.testconfig.given
 
 
-class TestBS1Try:
+class TestСBS1Try:
 
 
   @Test def try_00n_p(): Unit = 
@@ -151,7 +152,7 @@ class TestBS1Try:
      val r = c.run()
      assert(r.isFailure)
      val Failure(ex) = r
-     assert(ex.getMessage == "failSyncOp")
+     assert(ex.getMessage == "BBB")
      assert(x == 2)
 
 
@@ -219,6 +220,27 @@ class TestBS1Try:
      val r = c.run()
      assert(r.isFailure)
      assert( wasInCatch )
+
+  class Ex1 extends RuntimeException("Ex1")
+  class Ex2 extends RuntimeException("Ex2")
+
+  @Test def tryThrowingOther(): Unit = {
+      val c = async {
+         try {
+            await(T1.cbi(2))
+            if true then
+               throw Ex2()
+         }catch{
+            case ex: Ex1 => 1 
+         }
+         2
+      }
+      val r = c.run()
+      assert(r.isFailure)
+      val Failure(ex) = r
+      assert(ex.isInstanceOf[Ex2])
+  }
+     
 
 
 

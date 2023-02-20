@@ -1,7 +1,7 @@
 /*
  * dotty-cps-async: https://github.com/rssh/dotty-cps-async
  *
- * (C) Ruslan Shevchenko <ruslan@shevchenko.kiev.ua>, Kyiv, 2020, 2021
+ * (C) Ruslan Shevchenko <ruslan@shevchenko.kiev.ua>, Kyiv, 2020, 2021, 2022
  */
 package cps.macros
 
@@ -9,9 +9,11 @@ import scala.language.implicitConversions
 
 import scala.quoted._
 import scala.compiletime._
+import scala.util.control.NonFatal
 
 import cps.*
 import cps.macros.*
+import cps.macros.common.*
 import cps.macros.forest.*
 import cps.macros.misc.*
 import cps.macros.observatory.*
@@ -23,18 +25,19 @@ object Async {
 
        transparent inline def apply[T](inline expr: C ?=> T) =
             //transform[F,T](using am)(expr)
+            //   
             am.apply(transformContextLambda(expr))
             //am.apply(x =>
             //   transform[F,T,C](expr,x)
             //)
 
        
-       transparent inline def in[T](using mc: CpsMonadContextProvider[F] )(inline expr: mc.Context ?=> T ): F[T]  = 
+       transparent inline def in[T](mc: CpsMonadContextProvider[F] )(inline expr: mc.Context ?=> T ): F[T]  = 
             mc.contextualize(transformContextLambda(expr))
        
   }
 
-  inline def async[F[_]](using am:CpsMonad[F]) =
+  transparent inline def async[F[_]](using am:CpsMonad[F]) =
           new InferAsyncArg(using am)
      
 
@@ -55,6 +58,7 @@ object Async {
    **/
   def transformImpl[F[_]:Type,T:Type,C<:CpsMonadContext[F]:Type](f: Expr[T], c:Expr[C])(using Quotes): Expr[F[T]] =
     import quotes.reflect._
+      
     Expr.summon[CpsMonad[F]] match
        case Some(dm) =>
           transformMonad[F,T,C](f,dm,c)
@@ -70,7 +74,7 @@ object Async {
   def transformMonad[F[_]:Type,T:Type, C<:CpsMonadContext[F]:Type](f: Expr[T], dm: Expr[CpsMonad[F]], mc:Expr[C])(using Quotes): Expr[F[T]] =
     import quotes.reflect._
     val flags = adoptFlags(f, dm)
-    val DEBUG = true
+    val DEBUG = flags.debugLevel > 0
     try
       if flags.printCode then
         try
@@ -93,19 +97,35 @@ object Async {
       observatory.analyzeTree[F]
       val r = WithOptExprProxy("cpsMonad", dm){
            dm => 
-              val cpsExpr = rootTransform[F,T,C](f,dm,mc,memoization,flags,observatory,0, None)
-              if (DEBUG) {
+              val optRuntimeAwait = Expr.summon[CpsRuntimeAwait[F]]
+              if ( flags.useLoomAwait && optRuntimeAwait.isDefined && 
+                                         optRuntimeAwait.forall(_.asTerm.tpe <:< TypeRepr.of[CpsFastRuntimeAwait[F]])  ) {
+               val cpsRuntimeAwait = optRuntimeAwait.get
+               if (dm.asTerm.tpe <:< TypeRepr.of[CpsAsyncMonad[F]]) then
+                  val dma = dm.asExprOf[CpsAsyncMonad[F]]
+                  val transformed = loomTransform[F,T,C](f,dma,mc.asExprOf[C],cpsRuntimeAwait, memoization, observatory, flags)
+                  if (dm.asTerm.tpe <:< TypeRepr.of[CpsAsyncEffectMonad[F]]) then
+                     '{ ${dm.asExprOf[CpsEffectMonad[F]]}.delay(${transformed}) }
+                  else if (dm.asTerm.tpe <:< TypeRepr.of[CpsSchedulingMonad[F]]) then
+                     '{ ${dm.asExprOf[CpsSchedulingMonad[F]]}.spawnSync(${transformed}) }
+                  else  
+                     '{  ${dm}.lazyPure(${transformed}) }
+               else
+                  report.throwError(s"loom enbled but monad  ${dm.show} of type ${dm.asTerm.tpe.widen.show} is not Async, runtimeAwait = ${cpsRuntimeAwait.show}")
+              } else {
+               val cpsExpr = rootTransform[F,T,C](f,dm,mc,memoization, optRuntimeAwait, flags,observatory, 0, None)
+               if (DEBUG) {
                  TransformUtil.dummyMapper(cpsExpr.transformed.asTerm, Symbol.spliceOwner)
-              }
-              val retval = if (dm.asTerm.tpe <:< TypeRepr.of[CpsEffectMonad[F]]) then       
+               }
+               val retval = if (dm.asTerm.tpe <:< TypeRepr.of[CpsEffectMonad[F]]) then       
                  '{ ${dm.asExprOf[CpsEffectMonad[F]]}.flatDelay(${cpsExpr.transformed}) }
-              else if (dm.asTerm.tpe <:< TypeRepr.of[CpsSchedulingMonad[F]]) then       
+               else if (dm.asTerm.tpe <:< TypeRepr.of[CpsSchedulingMonad[F]]) then       
                  '{ ${dm.asExprOf[CpsSchedulingMonad[F]]}.spawn(${cpsExpr.transformed}) }
-              else
+               else
                  if (flags.debugLevel > 10) then
                     println(s"dm.asTerm.tpe = ${dm.asTerm.tpe.show} not implements CpsEffectMonad[F], f=$Type[F].show")
                  cpsExpr.transformed
-              if (DEBUG) {
+               if (DEBUG) {
                  try {
                      TransformUtil.dummyMapper(retval.asTerm, Symbol.spliceOwner)
                  }catch{
@@ -113,8 +133,9 @@ object Async {
                      println(s"failed term: ${retval.show}")
                      throw ex
                  }      
-              } 
-              retval
+               } 
+               retval
+              }
       }
       if (DEBUG) {
          TransformUtil.dummyMapper(r.asTerm, Symbol.spliceOwner)
@@ -137,36 +158,40 @@ object Async {
 
 
   def adoptFlags[F[_]:Type,T](f: Expr[T], dm: Expr[CpsMonad[F]])(using Quotes): AsyncMacroFlags =
-    import quotes.reflect._
-    /*
-    Expr.summon[AsyncMacroFlags] match
-      case Some(flagsExpr) =>
-        flagsExpr match
-          case Expr(flags) => flags
-          case _  =>
-            throw MacroError(
+      import quotes.reflect._
+      /*
+      Expr.summon[AsyncMacroFlags] match
+         case Some(flagsExpr) =>
+            flagsExpr match
+               case Expr(flags) => flags
+               case _  =>
+                  throw MacroError(
                     s"AsyncMacroFlags ($flagsExpr) is not a compile-time value", flagsExpr )
-      case None =>
-     */
-       import cps.macros.flags.{*, given}
-            val printTree = Expr.summon[PrintTree.type].isDefined
-            val printCode = Expr.summon[PrintCode.type].isDefined
-            val debugLevel = Expr.summon[DebugLevel] match
+         case None =>
+      */
+      import cps.macros.flags.{*, given}
+      val printTree = Expr.summon[PrintTree.type].isDefined
+      val printCode = Expr.summon[PrintCode.type].isDefined
+      val debugLevel = Expr.summon[DebugLevel] match
                  case Some(expr) =>
                    expr match
                       case Expr(v) => v.value
                       case other  =>
                           throw MacroError(s"DebugLevel ${other.show} is not a compile-time value", other)
                  case None => 0
-            val automaticColoringTag = Expr.summon[cps.automaticColoring.AutomaticColoringTag[F]]
-            val automaticColoring = automaticColoringTag.isDefined
-            if (debugLevel > 0)
+      val automaticColoringTag = Expr.summon[cps.automaticColoring.AutomaticColoringTag[F]]
+      val automaticColoring = automaticColoringTag.isDefined
+      if (debugLevel > 0)
                println(s"automaticColoringTag: ${automaticColoringTag.map(_.show)}")
-            val customValueDiscard = Expr.summon[cps.ValueDiscard.CustomTag].isDefined || automaticColoring
-            val warnValueDiscard = Expr.summon[cps.ValueDiscard.WarnTag].isDefined || 
+      val customValueDiscard = Expr.summon[cps.ValueDiscard.CustomTag].isDefined || automaticColoring
+      val warnValueDiscard = Expr.summon[cps.ValueDiscard.WarnTag].isDefined || 
                                      (automaticColoring && 
                                       Expr.summon[cps.automaticColoring.WarnValueDiscard[F]].isDefined )
-            AsyncMacroFlags(printCode,printTree,debugLevel, true, customValueDiscard, warnValueDiscard, automaticColoring)
+      val useLoomAwait = Expr.summon[UseLoomAwait.type].isDefined // || CompilationInfo.XmacroSettings.contains("cps:loom") - experimental
+      //val pos = Position.ofMacroExpansion
+      //println(s"!!!adoptFlags, useLoomAwait = ${useLoomAwait} for ${pos.sourceFile.path}:${pos.startLine}")
+      AsyncMacroFlags(printCode,printTree,debugLevel, true, customValueDiscard, warnValueDiscard, automaticColoring,
+                     useLoomAwait = useLoomAwait)
 
 
   def resolveMemoization[F[_]:Type, T:Type](f: Expr[T], dm: Expr[CpsMonad[F]])(using Quotes): 
@@ -194,6 +219,7 @@ object Async {
 
   def rootTransform[F[_]:Type,T:Type,C<:CpsMonadContext[F]:Type](f: Expr[T], dm:Expr[CpsMonad[F]], mc:Expr[C], 
                                       optMemoization: Option[TransformationContext.Memoization[F]],
+                                      optRuntimeAwait: Option[Expr[CpsRuntimeAwait[F]]],
                                       flags: AsyncMacroFlags,
                                       observatory: Observatory.Scope#Observatory,
                                       nesting: Int,
@@ -201,7 +227,8 @@ object Async {
                                            using Quotes): CpsExpr[F,T] =
      val tType = summon[Type[T]]
      import quotes.reflect._    
-     val cpsCtx = TransformationContext[F,T,C](f,tType,dm,mc,optMemoization,flags,observatory,nesting,parent)
+     val cpsCtx = TransformationContext[F,T,C](f,tType,dm,mc,optMemoization,optRuntimeAwait,
+                                               flags,observatory, nesting,parent)
      val retval = f match 
          case '{ if ($cond)  $ifTrue  else $ifFalse } =>
                             IfTransform.run(cpsCtx, cond, ifTrue, ifFalse)
@@ -214,8 +241,8 @@ object Async {
          case _ =>
              val fTree = f.asTerm
              fTree match {
-                case Apply(fun,args) =>
-                   ApplyTransform(cpsCtx).run(fun,args)
+                case afTree@Apply(fun,args) =>
+                   ApplyTransform(cpsCtx).run(afTree,fun,args)
                 case TypeApply(fun,args) =>
                    TypeApplyTransform(cpsCtx).run(fun,args)
                 case Assign(left,right) =>
@@ -256,15 +283,6 @@ object Async {
                    println("fTree:"+fTree)
                    throw MacroError(s"language construction is not supported: ${fTree}", f)
              }
-     if (true) then // check
-         val dummyMap = new TreeMap() {}
-         try {
-            val x = dummyMap.transformTerm(retval.transformed.asTerm)(Symbol.spliceOwner) 
-         }catch{
-            case ex: Throwable =>
-               println(s"Here, input term is ${f.show}, tree:${f.asTerm}")
-               throw ex;
-         }  
      retval
 
 
@@ -272,7 +290,9 @@ object Async {
                               cpsCtx: TransformationContext[F,T,C]
                               )(using Quotes):CpsExpr[F,S]=
         rootTransform(f,cpsCtx.monad, cpsCtx.monadContext, cpsCtx.memoization,
-                      cpsCtx.flags,cpsCtx.observatory,cpsCtx.nesting+1, Some(cpsCtx))
+                      cpsCtx.runtimeAwait,
+                      cpsCtx.flags,cpsCtx.observatory, 
+                      cpsCtx.nesting+1, Some(cpsCtx))
 
 
   def transformContextLambdaImpl[F[_]:Type, T:Type, C<:CpsMonadContext[F]:Type](cexpr: Expr[C ?=> T])(using Quotes): Expr[C => F[T]] =
@@ -299,7 +319,7 @@ object Async {
       def transformNotInlined(t: Term): Term =
          val (oldParams, body, nestFun) = extractLambda(t)
          val oldValDef = oldParams.head
-         val transformed = transformImpl[F,T,C](body.asExprOf[T], Ref(oldValDef.symbol).asExprOf[C])
+         val transformed = transformImpl[F,T,C](body.changeOwner(Symbol.spliceOwner).asExprOf[T], Ref(oldValDef.symbol).asExprOf[C])
          val mt = MethodType(List(oldValDef.name))( _ => List(oldValDef.tpt.tpe), _ => TypeRepr.of[F[T]])
          val nLambda = Lambda(Symbol.spliceOwner, mt, (owner, params) => {
             TransformUtil.substituteLambdaParams( oldParams, params, transformed.asTerm, owner ).changeOwner(owner)
@@ -314,5 +334,18 @@ object Async {
          '{
             $dm.apply( mc => ${transformMonad(f, dm, 'mc)})
           }
+
+  def loomTransform[F[_]:Type, T:Type, C<:CpsMonadContext[F]:Type](f: Expr[T], 
+                                                        dm: Expr[CpsAsyncMonad[F]], 
+                                                        ctx: Expr[C], 
+                                                        runtimeApi: Expr[CpsRuntimeAwait[F]],
+                                                        optMemoization: Option[TransformationContext.Memoization[F]],
+                                                        observatory: Observatory.Scope#Observatory,
+                                                        flags: AsyncMacroFlags,
+                                                        )(using Quotes):Expr[T] = {
+      //println(s"loomTransform for ${f.show}")                                                   
+      loom.LoomTransform.run(f,dm,ctx,runtimeApi,flags,optMemoization,observatory)
+   } 
+
 
 }

@@ -1,11 +1,12 @@
 // CPS Transform for tasty inlined
-// (C) Ruslan Shevchenko <ruslan@shevchenko.kiev.ua>, 2019, 2020, 2021
+// (C) Ruslan Shevchenko <ruslan@shevchenko.kiev.ua>, 2019, 2020, 2021, 2022
 package cps.macros.forest
 
 import scala.quoted._
 
 import cps._
 import cps.macros._
+import cps.macros.common._
 import cps.macros.misc._
 import scala.collection.immutable.HashMap
 
@@ -32,7 +33,7 @@ trait InlinedTreeTransform[F[_], CT, CC<:CpsMonadContext[F]]:
                                    newBindings: List[Definition], 
                                    awaitVals: List[ValDef])
   
-  def runInlined(origin: Inlined): CpsTree =
+  def runInlined(origin: Inlined)(owner: Symbol): CpsTree =
     if (cpsCtx.flags.debugLevel >= 15) then
         cpsCtx.log(s"Inlined, origin=${safeShow(origin)}")  
     val monad = cpsCtx.monad.asTerm
@@ -46,13 +47,13 @@ trait InlinedTreeTransform[F[_], CT, CC<:CpsMonadContext[F]]:
                  case Some(lambda) => 
                     lambda match
                       case Lambda(params, body) =>
-                         val cpsBinding = runRoot(body)
+                         val cpsBinding = runRoot(body)(TransformUtil.lambdaBodyOwner(lambda))
                          val resultType = vx.tpt.tpe match
                              case AppliedType(fun, args) => args.last
                              case _ => body.tpe.widen
                          if (cpsBinding.isAsync) then
-                            val lambdaTree = new AsyncLambdaCpsTree(lambda, params, cpsBinding, resultType)
-                            val newSym = Symbol.newVal(Symbol.spliceOwner, name, lambdaTree.rtpe,  vx.symbol.flags, Symbol.noSymbol)
+                            val lambdaTree = new AsyncLambdaCpsTree(owner, lambda, params, cpsBinding, resultType)
+                            val newSym = Symbol.newVal(owner, name, lambdaTree.rtpe,  vx.symbol.flags, Symbol.noSymbol)
                             val rLambda = lambdaTree.rLambda.changeOwner(newSym)
                             val newValDef = ValDef(newSym, Some(rLambda))
                             // check:
@@ -70,7 +71,7 @@ trait InlinedTreeTransform[F[_], CT, CC<:CpsMonadContext[F]]:
                                  (owner,args)=> TransformUtil.substituteLambdaParams(params,args,body,owner)
                                )
                             ))
-                            val bindingRecord = InlinedFunBindingRecord(newSym, CpsTree.pure(newValDef.rhs.get), vx, resultType) 
+                            val bindingRecord = InlinedFunBindingRecord(newSym, CpsTree.pure(newSym,newValDef.rhs.get), vx, resultType) 
                             s.copy(
                                changes = s.changes.updated(vx.symbol, bindingRecord),
                                newBindings = newValDef::s.newBindings
@@ -82,12 +83,10 @@ trait InlinedTreeTransform[F[_], CT, CC<:CpsMonadContext[F]]:
                          s.copy(newBindings = vx::s.newBindings)
                  case None => 
                     val cpsRhs = try {
-                            runRoot(rhs)
+                            runRoot(rhs)(owner)
                       } catch {
                          case ex: MacroError =>
                            report.warning(s"error during transformation of valdef in inline, tpt=${tpt.show}\n, rhs=${rhs.show}\n, ex=${ex}", posExprs(rhs))
-                           println("AAA:stdout")
-                           ex.printStackTrace(System.err)
                            throw ex
                       }
                     cpsRhs.syncOrigin match
@@ -109,11 +108,7 @@ trait InlinedTreeTransform[F[_], CT, CC<:CpsMonadContext[F]]:
                             val awaitValSym = Symbol.newVal(Symbol.spliceOwner, name+"$await", tpt.tpe,  
                                                             vx.symbol.flags, Symbol.noSymbol)
                             val awaitVal = ValDef(awaitValSym, Some(
-                                   Apply(Apply(TypeApply(Ref(awaitSymbol),
-                                                         List(TypeTree.of[F], Inferred(cpsRhs.otpe), TypeTree.of[F])),
-                                               List(Ref(newSym))),
-                                         List(monad, monadContext)).changeOwner(awaitValSym)
-
+                                   generateAwaitFor(Ref(newSym), cpsRhs.otpe).changeOwner(awaitValSym)
                             ))
                             val bindingRecord =  InlinedValBindingRecord(awaitValSym, cpsRhs, vx) 
                             s.copy(newBindings = newValDef::s.newBindings,
@@ -161,12 +156,7 @@ trait InlinedTreeTransform[F[_], CT, CC<:CpsMonadContext[F]]:
                                   val newApply = Select.unique(Ref(funBinding.newSym),"apply")
                                   val changed = Apply(TypeApply(newApply,targs),newArgs)
                                   if (funBinding.cpsTree.isAsync) then
-                                     Apply(Apply(TypeApply(
-                                               Ref(awaitSymbol),
-                                               List(TypeTree.of[F], Inferred(changed.tpe))),
-                                             List(changed)),
-                                       List(monad)
-                                     )
+                                     generateAwaitFor(changed, changed.tpe)
                                   else
                                      changed
                                 case _ =>
@@ -180,11 +170,7 @@ trait InlinedTreeTransform[F[_], CT, CC<:CpsMonadContext[F]]:
                               val newApply = Select.unique(Ref(binding.newSym),"apply")
                               val changed = Apply(newApply,newArgs)
                               if (binding.cpsTree.isAsync) then
-                                 Apply(Apply(TypeApply(
-                                               Ref(awaitSymbol),
-                                               List(TypeTree.of[F], Inferred(changed.tpe))),
-                                             List(changed)),
-                                       List(monad))
+                                 generateAwaitFor(changed, changed.tpe)
                               else
                                  changed
                            case _ =>
@@ -232,7 +218,8 @@ trait InlinedTreeTransform[F[_], CT, CC<:CpsMonadContext[F]]:
     val body  = 
       if (!awaitVals.isEmpty) {
              bodyWithoutAwaits.changeOwner(Symbol.spliceOwner) match
-                 case Block(statements, last) => Block(awaitVals ++ statements, last)
+                 case block@Block(statements, last) => 
+                     TransformUtil.prependStatementsToBlock(awaitVals,block)
                  case other => Block(awaitVals, other)
       } else 
              bodyWithoutAwaits 
@@ -244,11 +231,11 @@ trait InlinedTreeTransform[F[_], CT, CC<:CpsMonadContext[F]]:
         funValDefs.changes.foreach{ b =>
            cpsCtx.log(s"fubValDef changes binding: ${b}")
         } 
-    val cpsBody = runRoot(body)
+    val cpsBody = runRoot(body)(owner)
     if (origin.bindings.isEmpty) then
        cpsBody
     else
-       InlinedCpsTree(origin, funValDefs.newBindings.reverse,  cpsBody)
+       InlinedCpsTree(owner, origin, funValDefs.newBindings.reverse,  cpsBody)
 
 
   def checkLambdaDef(term:Term):Option[Term] =
@@ -257,6 +244,21 @@ trait InlinedTreeTransform[F[_], CT, CC<:CpsMonadContext[F]]:
         case lt@Lambda(params,body) => Some(lt)
         case Inlined(call,binding,body) => checkLambdaDef(body)
         case _ => None
+
+
+  def generateAwaitFor(term: Term, tpe:TypeRepr): Term =
+   val monad = cpsCtx.monad.asTerm
+   val monadContext = cpsCtx.monadContext.asTerm
+   Apply(
+      Apply(
+         TypeApply(
+            Ref(awaitSymbol),
+            List(Inferred(TypeRepr.of[F]), Inferred(tpe), Inferred(TypeRepr.of[F]) )
+         ),
+         List(term)
+      ),
+      List(monad, monadContext)
+   )
 
 
 object InlinedTreeTransform:
@@ -278,7 +280,7 @@ object InlinedTreeTransform:
 
          def bridge(): CpsExpr[F,T] =
             val origin = inlinedTerm.asInstanceOf[quotes.reflect.Inlined]
-            runInlined(origin).toResult[T]
+            runInlined(origin)(qctx.reflect.Symbol.spliceOwner).toResult[T]
 
 
      }

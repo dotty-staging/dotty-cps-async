@@ -5,9 +5,10 @@ import scala.util.control.*
 import scala.collection.mutable.Stack
 
 import cps.*
+import cps.testconfig.given
 
 import org.junit.{Test,Ignore}
-import org.junit.Assert._
+import org.junit.Assert.*
 
 
 class DeferredDestructorsContext extends CpsMonadContext[ComputationBound] {
@@ -59,7 +60,7 @@ class DeferredDestructorsContext extends CpsMonadContext[ComputationBound] {
 
 }
 
-given DeferredDestructorsContextProvider: CpsMonadContextProvider[ComputationBound] with {
+object DeferredProvider extends CpsMonadContextProvider[ComputationBound] {
 
    type Context = DeferredDestructorsContext
 
@@ -72,12 +73,10 @@ given DeferredDestructorsContextProvider: CpsMonadContextProvider[ComputationBou
 
 class TestDeferredInContextMonad {
 
-  
-  
 
   @Test def testSimpleContext(): Unit = 
       var x = 0
-      val c = async.in{ scope ?=>
+      val c = async.in(DeferredProvider){ scope ?=>
         scope.deferr{ x = 1 } 
         1
       }

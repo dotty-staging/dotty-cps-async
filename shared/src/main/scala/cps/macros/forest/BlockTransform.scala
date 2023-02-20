@@ -6,6 +6,7 @@ import scala.quoted._
 
 import cps._
 import cps.macros._
+import cps.macros.common._
 import cps.macros.misc._
 
 
@@ -49,10 +50,7 @@ class BlockTransform[F[_]:Type, T:Type, C<:CpsMonadContext[F]:Type](cpsCtx: Tran
                                TypeTree.of[tp].toString + " [exception during print]"
 
                            if (cpsCtx.flags.customValueDiscard)
-                             val valueDiscard = TypeIdent(Symbol.classSymbol("cps.ValueDiscard")).tpe
-                             val tpe = t.tpe.widen.dealias
-                             val tpTree = valueDiscard.appliedTo(tpe)
-                             Implicits.search(tpTree) match
+                             ValueDiscardHelper.searchCustomDiscardFor(t) match
                                case sc: ImplicitSearchSuccess =>
                                   val pd = {
                                     if sc.tree.tpe <:< TypeRepr.of[cps.AwaitValueDiscard[?,?]] then
@@ -68,12 +66,13 @@ class BlockTransform[F[_]:Type, T:Type, C<:CpsMonadContext[F]:Type](cpsCtx: Tran
                                       report.warning(msg, t.pos)
                                   else
                                       report.error(msg, t.pos)
-                                  Async.nestTransform(p, cpsCtx)
+                                  Async.nestTransform[F,T,C,tp](p, cpsCtx)
                            else
                              report.warning(s"discarding non-unit value ${safeShow()}", t.pos)
-                             Async.nestTransform(p, cpsCtx)
+                             Async.nestTransform[F,T,C,tp](p, cpsCtx)
                        else
-                         Async.nestTransform(p, cpsCtx)
+                         // bug in dotty-3.1.2
+                         Async.nestTransform[F,T,C,tp](p, cpsCtx)
                case other =>
                        printf(other.show)
                        throw MacroError(s"can't handle term in block: $other",t.asExpr)
@@ -87,10 +86,12 @@ class BlockTransform[F[_]:Type, T:Type, C<:CpsMonadContext[F]:Type](cpsCtx: Tran
             printf(other.show)
             throw MacroError(s"unknown tree type in block: $other",patternCode)
      }
+     // last can be async lambda, which is not mapped to cpsExpr
      val rLast = Async.nestTransform(last.asExprOf[T],cpsCtx)
      val blockResult = rPrevs.foldRight(rLast)((e,s) => e.append(s))
      // wrap yet in one Expr, to avoid unrolling during append in enclosing block).
      val retval = CpsExpr.wrap(blockResult)
+
      if (cpsCtx.flags.debugLevel >= 15) then
          cpsCtx.log(s"last.isAsync=${rLast.isAsync}")
          cpsCtx.log(s"blockResult.isAsync=${blockResult.isAsync}")
@@ -146,10 +147,10 @@ class BlockTransform[F[_]:Type, T:Type, C<:CpsMonadContext[F]:Type](cpsCtx: Tran
                 Apply(    
                      Apply(
                        TypeApply(Ref(Symbol.requiredMethod("cps.await")), 
-                          List(Inferred(ftr),Inferred(ttr))),
+                          List(Inferred(ftr),Inferred(ttr),Inferred(ftr))),
                        List(p.asTerm)
                      ),
-                     List(ftm)
+                     List(ftm, cpsCtx.monadContext.asTerm)
                 ).asExpr
               case monadFailure: ImplicitSearchFailure =>
                 throw MacroError(s"Can't find appropriative monad for ${discardTerm.show}, ${monadFailure.explanation}  : ", p)

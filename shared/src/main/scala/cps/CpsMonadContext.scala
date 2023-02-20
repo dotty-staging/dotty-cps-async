@@ -20,28 +20,52 @@ trait CpsMonadContext[F[_]] {
 
 }
 
+/**
+ * marker trait for context with NOOP intercaprAwait operation 
+ **/
+trait CpsMonadNoAdoptContext[F[_]] extends CpsMonadContext[F] {
+
+  /**
+   * If is it statically known, that monad is evaluated in this context, then
+   * this call is completely eliminated by dotty-cps-async macro
+   *@return fa
+   **/
+   def adoptAwait[A](fa:F[A]):F[A] = fa
+
+} 
+
+
+class CpsMonadInstanceContextBody[F[_]](m: CpsMonadInstanceContext[F]) extends CpsMonadNoAdoptContext[F] {
+
+
+   def monad: CpsMonad[F] = m
+
+}
+
 
 /**
  * Trait for minimal monad context, which provides an instance of CpsMonad.
  * Mixin this trait into your monad in cases, when you monad have no internal API.
  **/
-trait CpsMonadInstanceContext[F[_]] extends CpsMonad[F] with CpsMonadContext[F] {
+trait CpsMonadInstanceContext[F[_]] extends CpsMonad[F] {
 
 
-  override type Context = CpsMonadInstanceContext[F]
+  type Context = CpsMonadInstanceContextBody[F]
 
   /**
   * run with this instance
   **/
   def apply[T](op: Context => F[T]): F[T] =
-    op(this.asInstanceOf[Context])
+    op(CpsMonadInstanceContextBody(this))
+  
 
-  /**
-  * If is it statically known, that monad is evaluated in this context, then
-  * this call is completely eliminated by dotty-cps-async macro
-  *@return fa
-  **/
-  def adoptAwait[A](fa:F[A]):F[A] = fa
+   /**
+   * If is it statically known, that monad is evaluated in this context, then
+   * this call is completely eliminated by dotty-cps-async macro
+   *@return fa
+   **/
+   def adoptAwait[A](fa:F[A]):F[A] = fa
+    
 
 }
 
@@ -52,7 +76,7 @@ trait CpsMonadInstanceContext[F[_]] extends CpsMonad[F] with CpsMonadContext[F] 
  **/
 trait CpsContextMonad[F[_],Ctx <: CpsMonadContext[F]]  extends CpsMonad[F] {
 
-  override type Context = Ctx
+  type Context = Ctx
 
   /**
    * Evaluate operation in context. 
@@ -66,4 +90,10 @@ trait CpsContextMonad[F[_],Ctx <: CpsMonadContext[F]]  extends CpsMonad[F] {
   def apply[T](op: Context => F[T]): F[T] =
     applyContext(c => op(c.asInstanceOf[Context]))
   
+}
+
+trait CpsConcurrentContextMonad[F[_], Ctx <: CpsMonadContext[F]] extends CpsConcurrentMonad[F] with CpsContextMonad[F, Ctx] {
+
+  type Context = Ctx
+
 }

@@ -6,16 +6,36 @@ import scala.concurrent.duration._
 import scala.quoted._
 import scala.util._
 import scala.util.control._
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+
+trait ExecutionContextProvider {
+     def executionContext: ExecutionContext
+}
+
+class FutureContext(m: FutureAsyncMonadAPI) extends CpsMonadNoAdoptContext[Future] with ExecutionContextProvider {
+
+   def monad: FutureAsyncMonadAPI = m
+
+   def executionContext = m.executionContext
+
+   def submit[A](a: Future[A]):Unit = {
+     // do nothing, since future now evaluated.
+   }
+
+}
 
 
 /**
  * Default CpsMonad implementation for `Future`
  **/
-class FutureAsyncMonadAPI(using ExecutionContext) extends CpsSchedulingMonad[Future] with CpsMonadInstanceContext[Future] {
+class FutureAsyncMonadAPI(using ExecutionContext) extends CpsSchedulingMonad[Future] with CpsContextMonad[Future, FutureContext] {
 
    type F[+T] = Future[T]
 
    override type WF[T] = F[T]
+
+   type Context = FutureContext
 
    def pure[T](t:T):Future[T] = Future.successful(t)
 
@@ -45,6 +65,7 @@ class FutureAsyncMonadAPI(using ExecutionContext) extends CpsSchedulingMonad[Fut
 
    def spawn[A](op: => F[A]): F[A] =
         val p = Promise[A]
+        //TODO: if loom enabled, ensure that we in loom thread
         summon[ExecutionContext].execute{ 
           () => 
               try
@@ -74,6 +95,11 @@ class FutureAsyncMonadAPI(using ExecutionContext) extends CpsSchedulingMonad[Fut
           p.tryComplete(Success(Right((fa,rb))))
        }
        p.future
+
+   override def applyContext[A](f: FutureContext => Future[A]): Future[A] = {
+       val ctx = new FutureContext(this)
+       spawn(f(ctx))  
+   }
 
   
    def executionContext = summon[ExecutionContext]
@@ -105,3 +131,6 @@ given toFutureConversion[F[_], T](using ExecutionContext, CpsSchedulingMonad[F])
     summon[CpsSchedulingMonad[F]].spawn(u)
     p.future
 
+
+
+//given [T](using FutureContext): NonLocalReturns.ReturnThrowable[T]

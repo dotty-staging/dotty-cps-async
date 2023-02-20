@@ -7,6 +7,8 @@ import scala.quoted._
 import scala.util.Success
 
 import cps.macros._
+import cps.testconfig.given
+
 
 class TestBS1If:
 
@@ -31,42 +33,47 @@ class TestBS1If:
      assert(c.run() == Success(1))
 
   @Test def tIfC1_011(): Unit = 
-     val c = Async.transform[ComputationBound,Int,ComputationBoundAsyncMonad.type]({
+     given ctx: CpsMonadInstanceContextBody[ComputationBound] = CpsMonadInstanceContextBody(ComputationBoundAsyncMonad)
+     val c = Async.transform[ComputationBound,Int,ComputationBoundAsyncMonad.Context]({
         if (true) await(T1.cbi(1)) else await(T1.cbi(2))
-     }, ComputationBoundAsyncMonad)
+     }, ctx)
      assert(c.run() == Success(1))
 
 
   @Test def tIfC1_100(): Unit = 
-     val c = Async.transform[ComputationBound,Int,ComputationBoundAsyncMonad.type]({
+     given ctx: CpsMonadInstanceContextBody[ComputationBound] = CpsMonadInstanceContextBody(ComputationBoundAsyncMonad)
+     val c = Async.transform[ComputationBound,Int,ComputationBoundAsyncMonad.Context]({
         if (await(T1.cbBool(true)))
             2 
         else 
             3
-     }, ComputationBoundAsyncMonad)
+     }, ctx)
      assert(c.run() == Success(2))
 
   @Test def tIfC1_100f(): Unit = 
-     val c = Async.transform[ComputationBound,Int,ComputationBoundAsyncMonad.type]({
+     given ctx: CpsMonadInstanceContextBody[ComputationBound] = CpsMonadInstanceContextBody(ComputationBoundAsyncMonad)
+     val c = Async.transform[ComputationBound,Int,ComputationBoundAsyncMonad.Context]({
         if (await(T1.cbBool(false)))
             2 
         else 
             3
-     }, ComputationBoundAsyncMonad)
+     }, ctx)
      assert(c.run() == Success(3))
   
 
   @Test def tIfC1_111(): Unit = 
-     val c = Async.transform[ComputationBound,Int,ComputationBoundAsyncMonad.type]({
+     given ctx: CpsMonadInstanceContextBody[ComputationBound] = CpsMonadInstanceContextBody(ComputationBoundAsyncMonad)
+     val c = Async.transform[ComputationBound,Int,ComputationBoundAsyncMonad.Context]({
         if (await(T1.cbBool(true)))
             await(T1.cbi(2))
         else 
             await(T1.cbi(3))
-     }, ComputationBoundAsyncMonad)
+     }, ctx)
      assert(c.run() == Success(2))
 
   @Test def tIfC1_inBlock(): Unit = 
-     val c = Async.transform[ComputationBound,Int, ComputationBoundAsyncMonad.type]({
+     given ctx: CpsMonadInstanceContextBody[ComputationBound] = CpsMonadInstanceContextBody(ComputationBoundAsyncMonad)
+     val c = Async.transform[ComputationBound,Int, ComputationBoundAsyncMonad.Context]({
        { val x = await(T1.cbBool(true))
          val y = 3
          val z = if (x)
@@ -75,7 +82,7 @@ class TestBS1If:
             await(T1.cbi(3))
          y+z
        }
-     }, ComputationBoundAsyncMonad)
+     }, ctx)
      assert(c.run() == Success(5))
 
   @Test def tIf_OneLeg_C00(): Unit = 

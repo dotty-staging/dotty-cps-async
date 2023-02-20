@@ -1,10 +1,12 @@
 package cps.macros.forest
 
-import scala.quoted._
+import scala.quoted.*
 
-import cps._
-import cps.macros._
-import cps.macros.misc._
+import cps.*
+import cps.macros.*
+import cps.macros.common.*
+import cps.macros.misc.*
+import cps.macros.forest.application.ApplicationShiftType
 
 
 trait LambdaTreeTransform[F[_], CT, CC<:CpsMonadContext[F]]:
@@ -14,25 +16,44 @@ trait LambdaTreeTransform[F[_], CT, CC<:CpsMonadContext[F]]:
   import quotes.reflect._
 
   // case lambdaTree @ Lambda(params,body)
-  def runLambda(lambdaTerm: Term, params: List[ValDef], expr: Term ): CpsTree =
+  def runLambda(lambdaTerm: Term, params: List[ValDef], body: Term )(owner: Symbol): CpsTree =
      if (cpsCtx.flags.debugLevel >= 10)
        cpsCtx.log(s"runLambda, lambda=${safeShow(lambdaTerm)}")
-       cpsCtx.log(s"runLambda, expr=${safeShow(expr)}")
-     val cpsBody = runRoot(expr)
+       cpsCtx.log(s"runLambda, body=${safeShow(body)}")
+     // TODO:  push cpsCtx is this is context function.  
+     val bodyOwner = TransformUtil.lambdaBodyOwner(lambdaTerm)
+     if (bodyOwner == Symbol.noSymbol) {
+        throw MacroError("Can't determinate body owner", lambdaTerm.asExpr)
+     }
+     val cpsBody = runRoot(body)(bodyOwner)
      val retval = if (cpsBody.isAsync) {
         // in general, shifted lambda
         if (cpsCtx.flags.allowShiftedLambda) then
-            AsyncLambdaCpsTree(lambdaTerm, params, cpsBody, lambdaTerm.tpe)
+            AsyncLambdaCpsTree(owner, lambdaTerm, params, cpsBody, lambdaTerm.tpe)
         else
             throw MacroError("await inside lambda functions without enclosing async block", lambdaTerm.asExpr)
+     } else if (cpsBody.isChanged) {
+        val paramNames = params.map(_.name)
+        val paramTypes = params.map(_.tpt.tpe)
+        val changedBody = cpsBody.syncOrigin.get
+        val mt = MethodType(paramNames)(_ => paramTypes, _ => changedBody.tpe.widen)
+        val newLambda = Lambda(owner, mt,
+                              (owner,args) => 
+                                 TransformUtil.substituteLambdaParams(params, args, changedBody, owner).changeOwner(owner)
+                        )
+        CpsTree.pure(owner,newLambda,true)                
      } else {
-        CpsTree.pure(lambdaTerm)
+        CpsTree.pure(owner,lambdaTerm)
      }
      retval
 
 
-  def shiftedMethodType(paramNames: List[String], paramTypes:List[TypeRepr], otpe: TypeRepr): MethodType =
+  /**
+  *  method type for (p1 ... pn) => F[otpe]
+  **/   
+  def cpsShiftedMethodType(paramNames: List[String], paramTypes:List[TypeRepr], otpe: TypeRepr): MethodType =
      MethodType(paramNames)(_ => paramTypes, _ => TypeRepr.of[F].appliedTo(otpe.widen))
+                                          
 
 
 
@@ -60,7 +81,7 @@ object LambdaTreeTransform:
             val origin = lambdaTerm.asInstanceOf[quotes.reflect.Term]
             val xparams = params.asInstanceOf[List[quotes.reflect.ValDef]]
             val xexpr   = expr.asInstanceOf[quotes.reflect.Term]
-            runLambda(origin, xparams, xexpr).toResult[T]
+            runLambda(origin, xparams, xexpr)(quotes.reflect.Symbol.spliceOwner).toResult[T]
 
 
      }

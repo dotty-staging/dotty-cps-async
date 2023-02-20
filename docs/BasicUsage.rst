@@ -1,112 +1,133 @@
 Dependency
-===========
+==========
 
-The current prerelease is 0.9.4 for using with scala-3.1.0.
+Sbt Example
+-----------
 
- .. code-block:: scala
-
-   scalaVersion := "3.1.0"
-   libraryDependencies += "com.github.rssh" %% "dotty-cps-async" % "0.9.5"
-
-JavaScript also supported.
+The current prerelease is |0.9.15| for using with Scala |3.2.2|_.
 
  .. code-block:: scala
 
-   libraryDependencies += "com.github.rssh" %%% "dotty-cps-async" % "0.9.5"
+   libraryDependencies += "com.github.rssh" %% "dotty-cps-async" % "0.9.15"
+
+JavaScript and Native targets are also supported.
+
+ .. code-block:: scala
+
+   libraryDependencies += "com.github.rssh" %%% "dotty-cps-async" % "0.9.15"
+
+**Note**: :red:`%%%` automatically determines whether we are in a Scala/JVM or a Scala.js or a Scala.Native project (see |Scala.js Cross-Building|_).
 
 
 
 Basic Usage
 ===========
 
-The usage is quite similar to working with async/await frameworks in Scala2 and other languages.
-We have two 'pseudo-functions' ``async`` and ``await`` [#f1]_ : 
+Traditional async/await interface
+---------------------------------
+
+
+The usage is similar to working with async/await frameworks in Scala 2 (e.g. |scala-async|_) and in other languages.
+
+We define two 'pseudo-functions' |async|_ and |await|_ [#f1]_ : 
 
  .. index:: async
  .. index:: await
 
  .. code-block:: scala
 
-    def async[F[_], T](using am:CpsMonad[F])(expr: T)=>F[T]
+    def async[F[_], T](using am: CpsMonad[F])(expr: T) => F[T]
 
-    def  await[F[_], T](f: F[T])(using CpsMonad[F]): T
+    def await[F[_], T](f: F[T])(using CpsMonad[F]): T
 
 
 
-Inside the async block, we can use await pseudo-function.
+Inside the async block, we can use the |await|_ pseudo-function.
 
 
  .. code-block:: scala
 
     import cps._
     
-    def  myFun(params) = async[MyMonad] {
-         // ... here is possible to use await: 
-         val x = await(something) 
-         // ...
+    def myFun(params) = async[MyMonad] {
+      // ... here is possible to use await: 
+      val x = await(something) 
+      // ...
     }
 
 
  .. index:: CpsMonad
  .. index:: CpsTryMonad
 
-`MyMonad` should be a type for which we have implemented `CpsMonad <https://github.com/rssh/dotty-cps-async/blob/master/shared/src/main/scala/cps/CpsMonad.scala>`_ or `CpsTryMonad <https://github.com/rssh/dotty-cps-async/blob/master/shared/src/main/scala/cps/CpsMonad.scala#L25>`_ (the latest supports try/catch) typeclass.
+In the above code type ``MyMonad`` must implement one of the two type classes |CpsMonad|_ or |CpsTryMonad|_ (which supports try/catch).
 
-The minimal complete snippet looks next:
+The minimal complete snippet looks as follows:
 
 
  .. code-block:: scala
 
     package com.example.myModule
 
-    import scala.concurrent.*
+    import scala.concurrent.{Await, Future}
     import scala.concurrent.ExecutionContext.Implicits.global
-    import cps.*                          //  cps itself
-    import cps.monads.{*,given}           //  support for build-in monads (i.e. Future)
+    import scala.concurrent.duration.Duration
+    import scala.util.{Failure, Success}
+    import cps.*                  // async, await
+    import cps.monads.{*, given}  // support for built-in monads (i.e. Future)
 
-    class TestMinimalExample:
+    object Example:
 
-      def fetchGreeting(): Future[String] =    // dummy async function
-         Future successful "Hi"
+      def fetchGreeting(): Future[String] =  // dummy async function
+        Future successful "Hi"
 
       def greet() = async[Future] {
-         val greeting = await(fetchGreeting())
-         println(greeting)
+        val greeting = await(fetchGreeting())
+        println(greeting)
       }
+
+      def main(args: Array[String]): Unit =
+        val f = Await.ready(greet, Duration(1, "seconds"))
+        f.failed.map { ex => println(ex.getMessage) }
   
 
+This minimal example is for |Future|_ monad and depends on library |dotty-cps-async|_ to be added to our project file ``build.sbt`` :
 
-This minimal example is for Future monad, support for which is bundled in dotty-cps-async. 
-You can look at the :ref:`Integrations` section for the libraries needed for well-known monadic frameworks. 
+ .. code-block:: scala
+
+  // https://mvnrepository.com/artifact/com.github.rssh/dotty-cps-async
+  libraryDependencies += "com.github.rssh" %% "dotty-cps-async" % "0.9.15"
 
 
-Also monad can be abstracted out as in the following example:
+**Note**: The :ref:`Integrations` section lists further library dependencies needed for integration with well-known monadic frameworks such as |Cats Effect|_, |Monix|_, |ScalaZ IO|_ or |ZIO|_ and streaming frameworks like |Akka Streams|_ and |fs2|_. 
+
+
+Also a monad can be abstracted out as in the following example:
 
 
  .. code-block:: scala
 
-    trait Hanlder[F[_]: CpsTryMonad]:
+    trait Handler[F[_]: CpsTryMonad]:
 
-      def run():F[Unit] = async[F]{
+      def run(): F[Unit] = async[F] {
         val connection = await(openConnection())
         try
           while
             val command = await(readCommand(connection))
             logCommand(command)
             val reply = await(handle(command))
-            if (!reply.isMuted)
-               await(connection.send(reply.toBytes))
+            if !reply.isMuted then
+              await(connection.send(reply.toBytes))
             !command.isShutdown
           do ()
         finally
           connection.close()
 
-Async macro will transform code inside async to something like
+The |async|_ macro will transform the code block into something like
 
  .. raw:: html
 
   <details>
-   <summary><a>code</a></summary>
+   <summary><a>transformed code</a></summary>
 
  .. code-block:: scala
 
@@ -139,12 +160,138 @@ Async macro will transform code inside async to something like
   </details>
 
 As transformation technique we use optimized monadic transform, the number of monadic brackets is the 
-same as the numer of ``await`` s in code.  
+same as the number of |await|_ s in the source code.  
 You can read the :ref:`notes about implementation details <random-notes>`.
+
+Alternative names
+-----------------
+
+`async/await` names appropriative for Future-s and effect monads. There are other monads for which direct style can be helpful 
+in such applications as probabilistic programming or navigation over search space or collections and many other.  
+We define alternative names for macroses: `reify/reflect`, which can be more appropriative in the general case:
+
+
+.. code-block:: scala
+
+ def bayesianCoin(nFlips: Int): Distribution[Trial] = reify[Distribution] {
+       val haveFairCoin = reflect(tf())
+       val myCoin = if (haveFairCoin) coin else biasedCoin(0.9)
+       val flips = reflect(myCoin.repeat(nFlips))
+       Trial(haveFairCoin, flips)
+  }
+
+
+.. code-block:: scala
+
+ import cps.*
+ import cps.monads.{*,given}
+
+ def allPairs[T](l: List[T]): List[(T,T)] = reify[List] {
+       (reflect(l),reflect(l))
+  }
+
+
+
+Yet one pair of names 'lift/unlift' used in monadless library by Flavio W. Brasill and can be enabled by importing `cps.syntax.monadless.*`.
+
+
+.. code-block:: scala
+
+ import cps.*
+ import cps.syntax.monadless.* 
+
+ class TestMonadlessSyntax { 
+
+  import cps.monads.FutureAsyncMonad
+
+  val responseString: Future[String] = lift {
+    try {
+      responseToString(unlift(badRequest.get))
+    } catch {
+      case e: Exception => s"received an exceptional result: $e"
+    }
+  }
+
+ }
+ 
 
 
 .. rubric:: Footnotes
 
-.. [#f1]  the definitions are simplified, in reality they are more complex, because we want infer the type of expression independently from the type of monad.
- 
+.. [#f1] The definitions of |async|_ and |await|_ are simplified, in reality they are more complex, because we want to infer the type of the expression independently from the type of monad.
 
+
+.. ###########################################################################
+.. ## Hyperlink definitions with text formating (e.g. verbatim, bold)
+
+.. |0.9.15| replace:: ``0.9.15``
+.. _0.9.15: https://repo1.maven.org/maven2/com/github/rssh/dotty-cps-async_3/0.9.15/
+
+.. /*to update*/ 
+
+.. |3.0.2| replace:: ``3.0.2``
+.. _3.0.2: https://github.com/lampepfl/dotty/releases/tag/3.0.2
+
+.. |3.1.0| replace:: ``3.1.0``
+.. _3.1.0: https://github.com/lampepfl/dotty/releases/tag/3.1.0
+
+.. |3.1.1| replace:: ``3.1.1``
+.. _3.1.1: https://github.com/lampepfl/dotty/releases/tag/3.1.1
+
+.. |3.2.0| replace:: ``3.2.0``
+.. _3.2.0: https://github.com/lampepfl/dotty/releases/tag/3.2.0
+
+.. |3.2.2| replace:: ``3.2.2``
+.. _3.2.2: https://github.com/lampepfl/dotty/releases/tag/3.2.1
+
+
+.. |Akka Streams| replace:: **Akka Streams**
+.. _Akka Streams: https://doc.akka.io/docs/akka/current/stream/
+
+.. |fs2| replace:: **Fs2**
+.. _fs2: https://fs2.io
+
+.. |async| replace:: ``async``
+.. _async: https://github.com/rssh/dotty-cps-async/blob/master/shared/src/main/scala/cps/Async.scala#L30
+
+.. |await| replace:: ``await``
+.. _await: https://github.com/rssh/dotty-cps-async/blob/master/shared/src/main/scala/cps/Async.scala#L19
+
+.. |Cats Effect| replace:: **Cats Effect**
+.. _Cats Effect: https://typelevel.org/cats-effect/
+
+.. |CpsMonad| replace:: ``CpsMonad``
+.. _CpsMonad: https://github.com/rssh/dotty-cps-async/blob/master/shared/src/main/scala/cps/CpsMonad.scala#L20
+
+.. |CpsTryMonad| replace:: ``CpsTryMonad``
+.. _CpsTryMonad: https://github.com/rssh/dotty-cps-async/blob/ff25b61f93e49a1ae39df248dbe4af980cd7f948/shared/src/main/scala/cps/CpsMonad.scala#L70
+
+.. |dotty-cps-async| replace:: **dotty-cps-async**
+.. _dotty-cps-async: https://github.com/rssh/dotty-cps-async#dotty-cps-async
+
+.. |Future| replace:: ``Future``
+.. _Future: https://www.scala-lang.org/api/current/scala/concurrent/Future.html
+
+.. |header_dotty-cps-async| replace:: dotty-cps-async
+.. _header_dotty-cps-async: https://github.com/rssh/dotty-cps-async#dotty-cps-async
+
+.. |header_scala3| replace:: Scala 3
+.. _header_scala3: https://dotty.epfl.ch/
+
+.. |Monix| replace:: **Monix**
+.. _Monix: https://monix.io/
+
+.. |Scala 3| replace:: **Scala 3**
+.. _Scala 3: https://dotty.epfl.ch/
+
+.. |scala-async| replace:: ``scala-async``
+.. _scala-async: https://github.com/scala/scala-async
+
+.. |Scala.js Cross-Building| replace:: **Scala.js Cross-Building**
+.. _Scala.js Cross-Building: https://www.scala-js.org/doc/project/cross-build.html
+
+.. |ScalaZ IO| replace:: **ScalaZ IO**
+.. _ScalaZ IO: https://scalaz.github.io
+
+.. |ZIO| replace:: **ZIO**
+.. _ZIO: https://zio.dev/

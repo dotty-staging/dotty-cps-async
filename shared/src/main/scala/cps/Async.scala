@@ -1,11 +1,9 @@
 /*
  * dotty-cps-async: https://github.com/rssh/dotty-cps-async
  *
- * (C) Ruslan Shevchenko <ruslan@shevchenko.kiev.ua>, Kyiv, 2020, 2021
+ * (C) Ruslan Shevchenko <ruslan@shevchenko.kiev.ua>, Kyiv, 2020, 2021, 2022
  */
 package cps
-
-import scala.language.implicitConversions
 
 import scala.annotation._
 import scala.quoted._
@@ -30,9 +28,17 @@ def await[F[_],T,G[_]](f: F[T])(using am:CpsAwaitable[F], ctx: CpsMonadContext[G
 transparent inline def async[F[_]](using am: CpsMonad[F]) =
    macros.Async.InferAsyncArg(using am)
 
-   
 
-// bug in dotty ?   
-//transparent inline def async[F[_]](using inline am: CpsContextMonad[F]) =
-//      new macros.Async.InferAsyncContextArg(using am)
-   
+
+/**
+ * Synonym for `async` which can be better operation name for non-computation monads.
+ **/
+transparent inline def reify[F[_]](using am: CpsMonad[F]) =
+   macros.Async.InferAsyncArg(using am)
+
+/**
+ * Synonym for `await` 
+ **/
+transparent inline def reflect[F[_],T,G[_]](f: F[T])(using inline am:CpsAwaitable[F], inline ctx: CpsMonadContext[G]): T = 
+   await[F,T,G](f)
+
